@@ -35,7 +35,7 @@ done
 
 ./scripts/feeds update -a
         rm -rf feeds/packages/lang/golang
-        git clone https://github.com/kenzok8/golang -b 1.26 feeds/packages/lang/golang
+        git clone https://github.com/kenzok8/golang -b 1.27 feeds/packages/lang/golang
 for dump in logs/feeds/jell/*/dump.txt; do
   [ -f "$dump" ] || continue
   bad_pkg="$(basename "$(dirname "$dump")")"
