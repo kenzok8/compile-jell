@@ -52,13 +52,16 @@ jobs:
     if: github.event.repository.owner.id == github.event.sender.id || ! github.event.sender.id  
     runs-on: ubuntu-26.04
     
-    name: Build ${{matrix.target}}
+    name: "Build ${{matrix.target}} ${{matrix.sdk}} #${{matrix.shard}}"
     timeout-minutes: 350
     strategy:
       fail-fast: false
       matrix:
         target: ["${{ github.event.client_payload.target }}"]
         sdk: ["24.10", "25.12"]
+        # Two shards per SDK so each leg stays under the 350m cap.
+        # Package names are assigned stably by cksum%2 (see Compile step).
+        shard: [1, 2]
         
     steps:
     - name: Checkout
@@ -298,6 +301,16 @@ jobs:
           echo -e "$(($(nproc)+1)) thread compile"
           fpkg="$(echo "${{github.event.action}}" | sed -e 's/\(aarch64_generic\|x86_64\|i386_pentium4\|arm_arm1176jzf-s_vfp\|aarch64_cortex-a72\|arm_cortex-a7\|arm_cortex-a7_neon-vfpv4\|arm_cortex-a9\|arm_cortex-a15_neon-vfpv4\|arm_cortex-a5_vfpv4\|mipsel_24kc\|mips_24kc\|aarch64_cortex-a53\|arm_xscale\|arm_cortex-a9_vfpv3-d16\| [0-9][0-9.]*\| ssh\| noser\| cw\)//g' | sed -e 's/ //g')"
           during="$(echo "${{github.event.action}}" | grep -o -E ' [0-9][0-9.]*' | sed -e 's/ //')"
+          # Shard assignment: stable by package-name cksum so the same
+          # package always lands on the same shard across runs.
+          SHARD="${{ matrix.shard }}"
+          SHARD_COUNT=2
+          function in_this_shard(){
+            local pkg="$1"
+            local h
+            h=$(printf '%s' "$pkg" | cksum | awk '{print $1}')
+            [ $(( h % SHARD_COUNT + 1 )) -eq "$SHARD" ]
+          }
           function comp(){
              echo "compile $ipk"
              cp -rf jell.b/$ipk package/feeds/jell/
@@ -330,7 +343,11 @@ jobs:
           for ipk in $(ls jell.b | grep -E "$fpkg"); do
             echo $ipk
             if [[ "$fpkg" && ! "$during" ]]; then
-              comp
+              if in_this_shard "$ipk"; then
+                comp
+              else
+                echo "skip $ipk (shard ${SHARD}/${SHARD_COUNT})"
+              fi
             else
               # No API call here: the old curl cost 1 request per package
               # (~863/job, ~4300 per 5-job batch) and burned the shared 5000/h
@@ -353,7 +370,11 @@ jobs:
           if [ -f ipk.txt ]; then
               for ipk in $(cat ipk.txt)
               do
-                comp
+                if in_this_shard "$ipk"; then
+                  comp
+                else
+                  echo "skip $ipk (shard ${SHARD}/${SHARD_COUNT})"
+                fi
               done
           fi
         echo "status=success" >> $GITHUB_ENV
@@ -412,21 +433,22 @@ jobs:
       # (P0-1/P1-1). Runs even if the job is cancelled (timeout-minutes)
       # so partial results are never lost. Unconditional: the publish job
       # depends on this artifact (the old UPLOAD_FIRMWARE_FOR_ARTIFACT
-      # flag must not gate it). Name carries matrix.sdk: v4 artifact
-      # names must be unique per run, and the old name (date3 + target
-      # only) collided between the 24.10 and 25.12 legs. No date in the
-      # name: the build may cross midnight, the publish job must compute
-      # the same name. overwrite: true lets a re-run of the build job
-      # replace the previous attempt's artifact instead of failing on
-      # a duplicate name.
+      # flag must not gate it). Name carries matrix.sdk and matrix.shard:
+      # v4 artifact names must be unique per run (sdk alone used to
+      # collide only across SDKs; shards need their own suffix too). No
+      # date in the name: the build may cross midnight, the publish job
+      # matches by pattern. overwrite: true lets a re-run of the build
+      # job replace the previous attempt's artifact instead of failing
+      # on a duplicate name.
       uses: actions/upload-artifact@main
       if: always()
       with:
-        name: packages-${{ matrix.target }}-${{ matrix.sdk }}
+        # Per-shard name: publish merges packages-<target>-<sdk>-s* below.
+        name: packages-${{ matrix.target }}-${{ matrix.sdk }}-s${{ matrix.shard }}
         path: |
           packages
           openwrt/error*.log
-        if_no_files_found: warn
+        if-no-files-found: warn
         overwrite: true
 
   # P0-1: publish is a separate short job. It downloads the artifact the
@@ -486,18 +508,122 @@ jobs:
         echo "date3=$(date +'%m.%d')" >> $GITHUB_ENV
 
     - name: Download build artifacts
-      # The build job uploads packages-<target>-<sdk> (packages/ plus
-      # openwrt/error*.log). A single-artifact download extracts directly
-      # to path, so packages/ and openwrt/error*.log land exactly where
-      # the steps below expect them. continue-on-error: the build may
-      # have died before uploading anything; Prepare then marks the run
-      # empty (SKIP_R2_UPLOAD) instead of failing the job.
+      # Build uploads one artifact per shard: packages-<target>-<sdk>-sN
+      # (packages/ plus openwrt/error*.log). Pattern + merge-multiple
+      # flattens every matching shard into path so packages/ and
+      # openwrt/error*.log land where the steps below expect them.
+      # Shard-local Packages/packages.adb collide on merge; the next
+      # step rebuilds a combined index from the merged package files.
+      # continue-on-error: the build may have died before uploading
+      # anything; Prepare then marks the run empty (SKIP_R2_UPLOAD)
+      # instead of failing the job.
       uses: actions/download-artifact@main
       continue-on-error: true
       if: always()
       with:
-        name: packages-${{ matrix.target }}-${{ matrix.sdk }}
+        pattern: packages-${{ matrix.target }}-${{ matrix.sdk }}-*
         path: .
+        merge-multiple: true
+
+    - name: Rebuild package index after shard merge
+      # merge-multiple keeps every *.ipk/*.apk and error_*.log, but the
+      # per-shard Packages / packages.adb only covered that shard's
+      # packages — last-writer-wins would publish a half index. Drop
+      # them and rebuild from the merged package set (OpenWrt
+      # ipkg-make-index style for ipk; apk mkndx for apk).
+      if: always()
+      run: |
+        set -euo pipefail
+        mkdir -p packages openwrt
+        rm -f packages/Packages packages/Packages.gz packages/Packages.sig               packages/packages.adb packages/packages.adb.* packages/APKINDEX*               packages/APKINDEX*.tar.gz 2>/dev/null || true
+
+        ipk_count=$(find packages -maxdepth 1 -type f -name '*.ipk' 2>/dev/null | wc -l)
+        apk_count=$(find packages -maxdepth 1 -type f -name '*.apk' 2>/dev/null | wc -l)
+        echo "Merged packages: ${ipk_count} ipk, ${apk_count} apk"
+
+        extract_ipk_control() {
+          local ipk="$1"
+          if command -v ar >/dev/null 2>&1 && ar t "$ipk" control.tar.gz >/dev/null 2>&1; then
+            ar -p "$ipk" control.tar.gz | tar -xzO ./control 2>/dev/null && return 0
+          fi
+          if tar -tzf "$ipk" ./control.tar.gz >/dev/null 2>&1; then
+            tar -xzOf "$ipk" ./control.tar.gz | tar -xzO ./control 2>/dev/null && return 0
+          fi
+          if tar -tzf "$ipk" control.tar.gz >/dev/null 2>&1; then
+            tar -xzOf "$ipk" control.tar.gz | tar -xzO ./control 2>/dev/null && return 0
+          fi
+          return 1
+        }
+
+        if [ "$ipk_count" -gt 0 ]; then
+          (
+            cd packages
+            : > Packages
+            for ipk in $(ls -1 *.ipk | sort); do
+              [ -f "$ipk" ] || continue
+              file_size=$(stat -L -c%s "$ipk")
+              if command -v sha256sum >/dev/null 2>&1; then
+                sha=$(sha256sum "$ipk" | awk '{print $1}')
+              else
+                sha=$(shasum -a 256 "$ipk" | awk '{print $1}')
+              fi
+              ctrl=$(mktemp)
+              if extract_ipk_control "$ipk" > "$ctrl"; then
+                # Mirror scripts/ipkg-make-index.sh: inject Filename/Size/SHA256sum
+                # immediately before Description. awk so GNU sed \n issues
+                # on the Ubuntu runner cannot break the Packages format.
+                if grep -q '^Description:' "$ctrl"; then
+                  awk -v fn="$ipk" -v sz="$file_size" -v sh="$sha" '
+                    /^Description:/ {
+                      print "Filename: " fn
+                      print "Size: " sz
+                      print "SHA256sum: " sh
+                    }
+                    { print }
+                  ' "$ctrl" >> Packages
+                else
+                  cat "$ctrl" >> Packages
+                  {
+                    printf 'Filename: %s\n' "$ipk"
+                    printf 'Size: %s\n' "$file_size"
+                    printf 'SHA256sum: %s\n' "$sha"
+                  } >> Packages
+                fi
+                echo >> Packages
+              else
+                echo "WARNING: could not read control from $ipk" >&2
+              fi
+              rm -f "$ctrl"
+            done
+            gzip -9nc Packages > Packages.gz
+          )
+          echo "Rebuilt Packages.gz for ${ipk_count} ipk(s)"
+        fi
+
+        if [ "$apk_count" -gt 0 ]; then
+          rebuilt=0
+          try_mkndx() {
+            (cd packages && apk mkndx -o packages.adb *.apk)
+          }
+          if command -v apk >/dev/null 2>&1 && try_mkndx; then
+            rebuilt=1
+          else
+            # Ubuntu runners do not ship Alpine apk; try apt, then a
+            # static fallback from alpine apk-tools releases is out of
+            # scope — warn and omit packages.adb rather than publish a
+            # half index from one shard.
+            sudo apt-get -qq update >/dev/null 2>&1 || true
+            sudo apt-get -qq install -y apk-tools >/dev/null 2>&1 || true
+            if command -v apk >/dev/null 2>&1 && try_mkndx; then
+              rebuilt=1
+            fi
+          fi
+          if [ "$rebuilt" -eq 1 ]; then
+            echo "Rebuilt packages.adb for ${apk_count} apk(s)"
+          else
+            echo "WARNING: could not rebuild packages.adb (apk CLI unavailable); uploading apks without apk index"
+          fi
+        fi
 
     - name: Prepare publish inputs
       # Recomputes what the build job's Organize step used to set
