@@ -1,0 +1,264 @@
+#=================================================
+# Restore-Feed: restore the R2 feed for one SDK/target from an
+# already-built draft release, without a full rebuild.
+#
+# Background (2026-12-05): Auto-Packages jobs hit the 6h GitHub
+# limit before the R2 upload step, so the feed at
+# down.dllkids.xyz/openwrt-feed never got the built packages,
+# while the draft release (with the .ipk files) was created.
+# This workflow replays ONLY the publish half of
+# .github/workflows/Auto-Package.yml for one SDK/target:
+#   download draft release assets -> generate Packages index
+#   -> rclone sync to R2 -> website index.html -> VPS scp/ssh.
+# It does NOT compile anything and does NOT touch jell.
+#
+# Scope limits (by design, do not silently widen):
+# - opkg SDKs only (24.10). 25.12 uses APK (packages.adb) and its
+#   index is generated differently; this workflow refuses it.
+# - One SDK/target per run. Other targets/SDKs need their own run
+#   (and their own draft release with built packages).
+# - The draft release must contain the .ipk files. Packages that
+#   failed to build (e.g. dae/daed/honk core binaries in the
+#   2026.12.05 mips_24kc draft) are NOT magically restored; they
+#   stay missing until a successful rebuild produces them.
+#=================================================
+
+name: Restore-Feed
+
+on:
+  workflow_dispatch:
+    inputs:
+      sdk:
+        description: "SDK version (opkg only, e.g. 24.10)"
+        required: true
+        default: "24.10"
+        type: string
+      target:
+        description: "Target (e.g. mips_24kc)"
+        required: true
+        default: "mips_24kc"
+        type: string
+      tag:
+        description: "Draft release tag holding the built .ipk files"
+        required: true
+        default: "2026.12.05-05/10_mips_24kc"
+        type: string
+
+# Draft releases are only visible to push access. The default
+# GITHUB_TOKEN is read-only, so contents:write is required for
+# `gh release download` to see the draft release at all.
+permissions:
+  contents: write
+
+concurrency:
+  group: restore-feed-${{ inputs.sdk }}-${{ inputs.target }}
+  cancel-in-progress: false
+
+env:
+  REMOTE_HOST: ${{ secrets.REMOTE_HOST }}
+  REMOTE_SSH_HOST: ${{ secrets.REMOTE_SSH_HOST }}
+  REMOTE_PORT: ${{ secrets.REMOTE_PORT }}
+  REMOTE_USER: ${{ secrets.REMOTE_USER }}
+  SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+  R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+  R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+  R2_BUCKET: ${{ secrets.R2_BUCKET }}
+  R2_PUBLIC_BASE_URL: ${{ secrets.R2_PUBLIC_BASE_URL }}
+  R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+  TZ: Asia/Shanghai
+
+jobs:
+  restore:
+    runs-on: ubuntu-26.04
+    name: Restore feed ${{ inputs.sdk }}/${{ inputs.target }} from ${{ inputs.tag }}
+    timeout-minutes: 60
+
+    steps:
+    - name: Checkout
+      uses: actions/checkout@main
+
+    - name: Check scope (opkg SDK only)
+      run: |
+        echo "SDK_VER=${{ inputs.sdk }}" >> $GITHUB_ENV
+        if [ "${{ inputs.sdk }}" != "24.10" ]; then
+          echo "ERROR: Restore-Feed only supports the opkg SDK 24.10." >&2
+          echo "25.12 uses APK (packages.adb) and needs a different index step." >&2
+          exit 1
+        fi
+        echo "Restoring ${{ inputs.sdk }}/${{ inputs.target }} from draft release ${{ inputs.tag }}"
+
+    - name: Download draft release assets
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      run: |
+        set -euo pipefail
+        mkdir -p packages
+        gh release download "${{ inputs.tag }}" \
+          --repo "${{ github.repository }}" \
+          --pattern '*.ipk' --dir packages --clobber
+        downloaded=$(find packages -maxdepth 1 -type f -name '*.ipk' | wc -l)
+        echo "Downloaded ${downloaded} .ipk files"
+        [ "$downloaded" -gt 0 ] || { echo "ERROR: no .ipk files downloaded from ${{ inputs.tag }}"; exit 1; }
+        expected=$(gh release view "${{ inputs.tag }}" --repo "${{ github.repository }}" --json assets --jq '.assets | length')
+        echo "Release ${{ inputs.tag }} has ${expected} assets"
+        [ "$downloaded" -eq "$expected" ] || { echo "ERROR: downloaded ${downloaded} but release has ${expected} assets (partial download?)"; exit 1; }
+
+    - name: Generate package index
+      # Same index the SDK build produces (package/Makefile, opkg path):
+      #   scripts/ipkg-make-index.sh . > Packages.manifest
+      #   grep -vE '^(Maintainer|LicenseFiles|Source|SourceName|Require|SourceDateEpoch)' Packages.manifest > Packages
+      #   (usign padding workaround) ; gzip -9nc Packages > Packages.gz
+      # No SDK is needed for this: the script only reads the .ipk control
+      # files. $MKHASH is the one host tool the script needs; the SDK
+      # builds it from tools/mkhash, here a tiny shim over sha256sum
+      # provides the same `mkhash <algo> <file>` interface.
+      run: |
+        set -euo pipefail
+        curl -fsSL -o ipkg-make-index.sh \
+          https://raw.githubusercontent.com/openwrt/openwrt/openwrt-24.10/scripts/ipkg-make-index.sh
+        mkdir -p "$RUNNER_TEMP/bin"
+        cat > "$RUNNER_TEMP/bin/mkhash" <<'EOF'
+        #!/bin/sh
+        # minimal mkhash shim: mkhash <algo> <file> prints the hex digest
+        algo="$1"; file="$2"
+        case "$algo" in
+          sha256) sha256sum "$file" | cut -d' ' -f1 ;;
+          md5) md5sum "$file" | cut -d' ' -f1 ;;
+          *) echo "unsupported algo: $algo" >&2; exit 1 ;;
+        esac
+        EOF
+        chmod +x "$RUNNER_TEMP/bin/mkhash"
+        cd packages
+        MKHASH="$RUNNER_TEMP/bin/mkhash" bash ../ipkg-make-index.sh . 2>&1 > Packages.manifest
+        grep -vE '^(Maintainer|LicenseFiles|Source|SourceName|Require|SourceDateEpoch)' Packages.manifest > Packages
+        case "$(((64 + $(stat -L -c%s Packages)) % 128))" in 110|111)
+          { echo ""; echo ""; } >> Packages;;
+        esac
+        gzip -9nc Packages > Packages.gz
+        echo "Index packages: $(grep -c '^Package: ' Packages)"
+        grep -c '^Package: ' Packages.manifest
+        ls -l Packages Packages.gz
+
+    - name: Upload packages to Cloudflare R2
+      # Copied from Auto-Package.yml ("Upload packages to Cloudflare R2"),
+      # except `rclone copy` -> `rclone sync`: a restore must make the
+      # remote directory match the draft release exactly, i.e. remove
+      # stale .ipk files left over from the older 650-package feed.
+      # The sync scope is only openwrt-feed/jell/<SDK>/<target>/ .
+      run: |
+        set -euo pipefail
+        [ -n "${{ env.R2_ACCESS_KEY_ID }}" ] || { echo "Missing R2_ACCESS_KEY_ID"; exit 1; }
+        [ -n "${{ env.R2_SECRET_ACCESS_KEY }}" ] || { echo "Missing R2_SECRET_ACCESS_KEY"; exit 1; }
+        [ -n "${{ env.R2_BUCKET }}" ] || { echo "Missing R2_BUCKET"; exit 1; }
+
+        curl -fsSL https://rclone.org/install.sh | sudo bash
+        mkdir -p ~/.config/rclone
+        cat > ~/.config/rclone/rclone.conf <<EOF
+        [r2]
+        type = s3
+        provider = Cloudflare
+        access_key_id = ${{ env.R2_ACCESS_KEY_ID }}
+        secret_access_key = ${{ env.R2_SECRET_ACCESS_KEY }}
+        endpoint = ${R2_ENDPOINT}
+        acl = private
+        no_check_bucket = true
+        EOF
+
+        pkg_count=$(find packages -maxdepth 1 -type f \( -name '*.ipk' -o -name '*.apk' \) | wc -l)
+        echo "Syncing ${pkg_count} packages to openwrt-feed/jell/${{ env.SDK_VER }}/${{ inputs.target }}/ ..."
+        rclone sync packages/ "r2:${{ env.R2_BUCKET }}/openwrt-feed/jell/${{ env.SDK_VER }}/${{ inputs.target }}/" \
+          --checksum --fast-list --transfers 8 --checkers 16
+
+        echo "Verifying upload ..."
+        REMOTE="r2:${{ env.R2_BUCKET }}/openwrt-feed/jell/${{ env.SDK_VER }}/${{ inputs.target }}"
+        remote_files=$(rclone lsf "$REMOTE" --files-only)
+        remote_count=$(echo "$remote_files" | grep -c . || true)
+        echo "Remote has ${remote_count} files"
+        [ "$remote_count" -gt 0 ] || { echo "ERROR: upload verification failed, no files at remote"; exit 1; }
+
+        # 验证索引文件是否上传成功（这样用户加 feed 后才能 apk update）
+        if echo "$remote_files" | grep -qE '^(packages\.adb|Packages\.gz)$'; then
+          echo "Index file present (feed is consumable)"
+        else
+          echo "WARNING: no packages.adb or Packages.gz at remote — feed will not be usable as third-party source"
+          exit 1
+        fi
+        echo "Upload verified OK"
+
+    - name: Generate website index page
+      # Copied verbatim from Auto-Package.yml ("Generate website index page").
+      run: |
+        set -euo pipefail
+        R2_BASE_URL="${{ env.R2_PUBLIC_BASE_URL }}"
+        [ -z "$R2_BASE_URL" ] && R2_BASE_URL="https://down.dllkids.xyz"
+        TARGET_DIR="website-index/${{ env.SDK_VER }}/${{ inputs.target }}"
+        mkdir -p "$TARGET_DIR"
+        INDEX_FILE="${TARGET_DIR}/index.html"
+        LINK_PREFIX="${R2_BASE_URL%/}/openwrt-feed/jell/${{ env.SDK_VER }}/${{ inputs.target }}"
+        RCLONE_REMOTE="r2:${{ env.R2_BUCKET }}/openwrt-feed/jell/${{ env.SDK_VER }}/${{ inputs.target }}"
+        {
+          printf '<!DOCTYPE html>\n<html><head><meta charset="utf-8"><meta http-equiv="x-ua-compatible" content="IE=edge">\n'
+          printf '<title>OpenWrt固件与插件</title><meta name="viewport" content="width=device-width, initial-scale=1">\n'
+          printf '<link rel="stylesheet" href="https://down.dllkids.xyz/Nginx-Fancyindex-Theme-dark/styles.css?v=20260224b">\n'
+          printf '<script type="text/javascript" src="https://down.dllkids.xyz/Nginx-Fancyindex-Theme-dark/jquery.min.js"></script>\n'
+          printf '</head><body class="theme-dark"><div id="raw_include_HEADER_md"></div>\n'
+          printf '<h1>OpenWrt固件插件: /openwrt-feed/jell/%s/%s/</h1>\n' "${{ env.SDK_VER }}" "${{ inputs.target }}"
+          printf '<table id="list"><thead><tr><th style="width:55%%">File Name</th><th style="width:20%%">File Size</th><th style="width:25%%">Date</th></tr></thead><tbody>\n'
+          printf '<tr><td class="link"><a href="../">Parent directory/</a></td><td class="size">-</td><td class="date">-</td></tr>\n'
+          rclone lsf "$RCLONE_REMOTE/" --files-only --format pst --separator "$(printf '\t')" | sort | while IFS="$(printf '\t')" read -r name size mtime; do
+            url_name="$(jq -nr --arg name "$name" '$name|@uri')"
+            href="${LINK_PREFIX}/${url_name}"
+            printf '<tr><td class="link"><a href="%s" title="%s">%s</a></td><td class="size">%s</td><td class="date">%s</td></tr>\n' "$href" "$name" "$name" "$size" "$mtime"
+          done
+          printf '</tbody></table><div id="raw_include_README_md"></div>\n'
+          printf '<footer><a href="https://github.com/kenzok8/openwrt_Build">GitHub仓库</a></footer>\n'
+          printf '<footer><a href="https://github.com/kenzok8">作者kenzo</a></footer>\n'
+          printf '<script src="https://unpkg.com/xregexp/xregexp-all.js"></script>\n'
+          printf '<script type="text/javascript" src="https://down.dllkids.xyz/Nginx-Fancyindex-Theme-dark/addNginxFancyIndexForm.js?v=20260224h"></script>\n'
+          printf '<script type="text/javascript" src="https://down.dllkids.xyz/Nginx-Fancyindex-Theme-dark/showdown.min.js"></script>\n'
+          printf '</body></html>\n'
+        } > "$INDEX_FILE"
+
+    - name: Upload index.html to R2
+      # Copied verbatim from Auto-Package.yml ("Upload index.html to R2").
+      run: |
+        set -euo pipefail
+        INDEX_FILE="website-index/${{ env.SDK_VER }}/${{ inputs.target }}/index.html"
+        [ -f "$INDEX_FILE" ] || { echo "no index.html, skip"; exit 0; }
+        rclone copyto "$INDEX_FILE" \
+          "r2:${{ env.R2_BUCKET }}/openwrt-feed/jell/${{ env.SDK_VER }}/${{ inputs.target }}/index.html" \
+          --checksum
+        echo "index.html uploaded to R2"
+
+    - name: Upload website index page to VPS temp
+      # Copied verbatim from Auto-Package.yml.
+      uses: appleboy/scp-action@master
+      continue-on-error: true
+      if: env.SSH_PRIVATE_KEY && env.REMOTE_SSH_HOST && env.REMOTE_USER && ! contains(github.event.action, 'noser')
+      with:
+        host: ${{ env.REMOTE_SSH_HOST }}
+        port: ${{ env.REMOTE_PORT }}
+        username: ${{ env.REMOTE_USER }}
+        key: ${{ env.SSH_PRIVATE_KEY }}
+        source: "website-index/${{ env.SDK_VER }}/${{ inputs.target }}/index.html"
+        target: "/tmp/compile-jell-feed-index/${{ github.run_id }}-${{ github.run_attempt }}/${{ env.SDK_VER }}/${{ inputs.target }}"
+        strip_components: 3
+
+    - name: Install website index page
+      # Copied verbatim from Auto-Package.yml.
+      uses: appleboy/ssh-action@master
+      continue-on-error: true
+      if: env.SSH_PRIVATE_KEY && env.REMOTE_SSH_HOST && env.REMOTE_USER && env.REMOTE_HOST && ! contains(github.event.action, 'noser')
+      with:
+        host: ${{ env.REMOTE_SSH_HOST }}
+        port: ${{ env.REMOTE_PORT }}
+        username: ${{ env.REMOTE_USER }}
+        key: ${{ env.SSH_PRIVATE_KEY }}
+        script: |
+          set -e
+          WEB_ROOT="/www/wwwroot/${{ env.REMOTE_HOST }}/openwrt-feed/jell"
+          SRC="/tmp/compile-jell-feed-index/${{ github.run_id }}-${{ github.run_attempt }}/${{ env.SDK_VER }}/${{ inputs.target }}/index.html"
+          DST="${WEB_ROOT}/${{ env.SDK_VER }}/${{ inputs.target }}"
+          sudo mkdir -p "$DST"
+          sudo install -o www -g www -m 0644 "$SRC" "$DST/index.html"
+          sudo touch "${WEB_ROOT}/${{ env.SDK_VER }}/.keep" "$DST/.keep"
