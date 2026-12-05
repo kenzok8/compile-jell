@@ -413,6 +413,14 @@ jobs:
           echo "WARNING: ${PKG_DIR} does not exist"
         fi
 
+        # 25.12 publish needs the same host apk that ran make package/index
+        # (Ubuntu apk-tools cannot mkndx an OpenWrt-compatible packages.adb).
+        if [ -x openwrt/staging_dir/host/bin/apk ]; then
+          mkdir -p host-tools
+          cp -L openwrt/staging_dir/host/bin/apk host-tools/apk
+          echo "Bundled OpenWrt host apk for publish mkndx"
+        fi
+
         pkg_count=$(find packages -maxdepth 1 -type f \( -name '*.ipk' -o -name '*.apk' \) 2>/dev/null | wc -l)
         echo "Total packages: ${pkg_count}"
         if [ "$pkg_count" -eq 0 ]; then
@@ -448,6 +456,7 @@ jobs:
         path: |
           packages
           openwrt/error*.log
+          host-tools/apk
         if-no-files-found: warn
         overwrite: true
 
@@ -508,121 +517,111 @@ jobs:
         echo "date3=$(date +'%m.%d')" >> $GITHUB_ENV
 
     - name: Download build artifacts
-      # Build uploads one artifact per shard: packages-<target>-<sdk>-sN
-      # (packages/ plus openwrt/error*.log). Pattern + merge-multiple
-      # flattens every matching shard into path so packages/ and
-      # openwrt/error*.log land where the steps below expect them.
-      # Shard-local Packages/packages.adb collide on merge; the next
-      # step rebuilds a combined index from the merged package files.
-      # continue-on-error: the build may have died before uploading
-      # anything; Prepare then marks the run empty (SKIP_R2_UPLOAD)
-      # instead of failing the job.
+      # Per-shard artifacts: packages-<target>-<sdk>-sN. Download into
+      # separate dirs (merge-multiple: false) so each shard's official
+      # Packages / packages.adb from `make package/index` is preserved;
+      # the next step merges them. continue-on-error: build may have
+      # died before uploading; Prepare then sets SKIP_R2_UPLOAD.
       uses: actions/download-artifact@main
       continue-on-error: true
       if: always()
       with:
         pattern: packages-${{ matrix.target }}-${{ matrix.sdk }}-*
-        path: .
-        merge-multiple: true
+        path: _shards
+        merge-multiple: false
 
-    - name: Rebuild package index after shard merge
-      # merge-multiple keeps every *.ipk/*.apk and error_*.log, but the
-      # per-shard Packages / packages.adb only covered that shard's
-      # packages — last-writer-wins would publish a half index. Drop
-      # them and rebuild from the merged package set (OpenWrt
-      # ipkg-make-index style for ipk; apk mkndx for apk).
+    - name: Merge shard packages and official indexes
+      # Shards partition packages by cksum%2 (no overlap). Reuse each
+      # shard's `make package/index` output instead of a home-grown
+      # indexer: concat Packages text + gzip; mkndx apks with the
+      # OpenWrt host apk bundled from the build. Packages.sig is dropped
+      # (CONFIG_SIGNATURE_CHECK=n; merged content would invalidate it).
       if: always()
       run: |
         set -euo pipefail
-        mkdir -p packages openwrt
-        rm -f packages/Packages packages/Packages.gz packages/Packages.sig               packages/packages.adb packages/packages.adb.* packages/APKINDEX*               packages/APKINDEX*.tar.gz 2>/dev/null || true
+        mkdir -p packages openwrt host-tools
+
+        shopt -s nullglob
+        shard_dirs=( _shards/*/ )
+        if [ ${#shard_dirs[@]} -eq 0 ]; then
+          echo "WARNING: no shard artifacts under _shards/"
+          # Keep empty packages/ so Prepare can set SKIP_R2_UPLOAD.
+          exit 0
+        fi
+
+        for d in "${shard_dirs[@]}"; do
+          echo "Merging from $d"
+          if [ -d "${d}packages" ]; then
+            find "${d}packages" -maxdepth 1 -type f \( -name '*.ipk' -o -name '*.apk' \) \
+              -exec cp -t packages/ {} +
+          fi
+          if [ -d "${d}openwrt" ]; then
+            find "${d}openwrt" -maxdepth 1 -type f -name 'error_*.log' \
+              -exec cp -t openwrt/ {} + 2>/dev/null || true
+          fi
+          if [ ! -x host-tools/apk ] && [ -x "${d}host-tools/apk" ]; then
+            cp -L "${d}host-tools/apk" host-tools/apk
+            chmod +x host-tools/apk
+          fi
+        done
 
         ipk_count=$(find packages -maxdepth 1 -type f -name '*.ipk' 2>/dev/null | wc -l)
         apk_count=$(find packages -maxdepth 1 -type f -name '*.apk' 2>/dev/null | wc -l)
         echo "Merged packages: ${ipk_count} ipk, ${apk_count} apk"
 
-        extract_ipk_control() {
-          local ipk="$1"
-          if command -v ar >/dev/null 2>&1 && ar t "$ipk" control.tar.gz >/dev/null 2>&1; then
-            ar -p "$ipk" control.tar.gz | tar -xzO ./control 2>/dev/null && return 0
+        # --- opkg index: concatenate official per-shard Packages ---
+        rm -f packages/Packages packages/Packages.gz packages/Packages.sig
+        : > packages/Packages.merge
+        for d in "${shard_dirs[@]}"; do
+          if [ -f "${d}packages/Packages" ]; then
+            # Ensure a blank line between shard blocks.
+            if [ -s packages/Packages.merge ]; then
+              printf '\n' >> packages/Packages.merge
+            fi
+            cat "${d}packages/Packages" >> packages/Packages.merge
+          elif [ -f "${d}packages/Packages.gz" ]; then
+            if [ -s packages/Packages.merge ]; then
+              printf '\n' >> packages/Packages.merge
+            fi
+            gzip -dc "${d}packages/Packages.gz" >> packages/Packages.merge
           fi
-          if tar -tzf "$ipk" ./control.tar.gz >/dev/null 2>&1; then
-            tar -xzOf "$ipk" ./control.tar.gz | tar -xzO ./control 2>/dev/null && return 0
-          fi
-          if tar -tzf "$ipk" control.tar.gz >/dev/null 2>&1; then
-            tar -xzOf "$ipk" control.tar.gz | tar -xzO ./control 2>/dev/null && return 0
-          fi
-          return 1
-        }
+        done
+        if [ -s packages/Packages.merge ]; then
+          # Collapse runs of blank lines to a single separator (join noise).
+          awk 'BEGIN{b=0} /^$/{b++; if(b<=1) print; next} {b=0; print}' \
+            packages/Packages.merge > packages/Packages
+          gzip -9nc packages/Packages > packages/Packages.gz
+          echo "Merged official Packages from shards -> Packages.gz"
+        else
+          rm -f packages/Packages
+          echo "No official Packages found in shards"
+        fi
+        rm -f packages/Packages.merge
+        # Stale per-shard signatures must not be published for merged content.
+        rm -f packages/Packages.sig
+        # Drop any collided/partial apk indexes copied above; rebuild below.
+        rm -f packages/packages.adb packages/packages.adb.* \
+              packages/APKINDEX* packages/APKINDEX*.tar.gz 2>/dev/null || true
 
-        if [ "$ipk_count" -gt 0 ]; then
+        # --- apk index: OpenWrt host apk mkndx over merged *.apk ---
+        if [ "$apk_count" -gt 0 ]; then
+          if [ ! -x host-tools/apk ]; then
+            echo "ERROR: ${apk_count} apk package(s) present but OpenWrt host apk was not in any shard artifact" >&2
+            echo "Refusing to publish without a valid packages.adb (would overwrite remote with a broken feed)." >&2
+            exit 1
+          fi
+          # Flags mirror openwrt package/Makefile index target (unsigned feed).
+          mkdir -p /tmp/apk-mkndx-root
           (
             cd packages
-            : > Packages
-            for ipk in $(ls -1 *.ipk | sort); do
-              [ -f "$ipk" ] || continue
-              file_size=$(stat -L -c%s "$ipk")
-              if command -v sha256sum >/dev/null 2>&1; then
-                sha=$(sha256sum "$ipk" | awk '{print $1}')
-              else
-                sha=$(shasum -a 256 "$ipk" | awk '{print $1}')
-              fi
-              ctrl=$(mktemp)
-              if extract_ipk_control "$ipk" > "$ctrl"; then
-                # Mirror scripts/ipkg-make-index.sh: inject Filename/Size/SHA256sum
-                # immediately before Description. awk so GNU sed \n issues
-                # on the Ubuntu runner cannot break the Packages format.
-                if grep -q '^Description:' "$ctrl"; then
-                  awk -v fn="$ipk" -v sz="$file_size" -v sh="$sha" '
-                    /^Description:/ {
-                      print "Filename: " fn
-                      print "Size: " sz
-                      print "SHA256sum: " sh
-                    }
-                    { print }
-                  ' "$ctrl" >> Packages
-                else
-                  cat "$ctrl" >> Packages
-                  {
-                    printf 'Filename: %s\n' "$ipk"
-                    printf 'Size: %s\n' "$file_size"
-                    printf 'SHA256sum: %s\n' "$sha"
-                  } >> Packages
-                fi
-                echo >> Packages
-              else
-                echo "WARNING: could not read control from $ipk" >&2
-              fi
-              rm -f "$ctrl"
-            done
-            gzip -9nc Packages > Packages.gz
+            ../host-tools/apk mkndx \
+              --root /tmp/apk-mkndx-root \
+              --keys-dir /tmp/apk-mkndx-root \
+              --allow-untrusted \
+              --output packages.adb \
+              *.apk
           )
-          echo "Rebuilt Packages.gz for ${ipk_count} ipk(s)"
-        fi
-
-        if [ "$apk_count" -gt 0 ]; then
-          rebuilt=0
-          try_mkndx() {
-            (cd packages && apk mkndx -o packages.adb *.apk)
-          }
-          if command -v apk >/dev/null 2>&1 && try_mkndx; then
-            rebuilt=1
-          else
-            # Ubuntu runners do not ship Alpine apk; try apt, then a
-            # static fallback from alpine apk-tools releases is out of
-            # scope — warn and omit packages.adb rather than publish a
-            # half index from one shard.
-            sudo apt-get -qq update >/dev/null 2>&1 || true
-            sudo apt-get -qq install -y apk-tools >/dev/null 2>&1 || true
-            if command -v apk >/dev/null 2>&1 && try_mkndx; then
-              rebuilt=1
-            fi
-          fi
-          if [ "$rebuilt" -eq 1 ]; then
-            echo "Rebuilt packages.adb for ${apk_count} apk(s)"
-          else
-            echo "WARNING: could not rebuild packages.adb (apk CLI unavailable); uploading apks without apk index"
-          fi
+          echo "Built packages.adb with OpenWrt host apk for ${apk_count} apk(s)"
         fi
 
     - name: Prepare publish inputs
