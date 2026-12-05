@@ -16,6 +16,18 @@ on:
   # schedule:
   #   - cron: 0 1 */1 * *
 
+# P0-2: one run per target at a time. A newer dispatch for the same
+# target cancels the older run (both SDK legs and its publish leg):
+# the changed-package window is time-based (~1.05d), so the new run
+# re-covers the old run's packages and nothing is lost; queueing
+# (cancel-in-progress: false) would pile stale 6h runs behind each
+# other. The group is per-target only: matrix context is not available
+# at workflow level, and one dispatch is one target x both SDKs anyway,
+# so the sdk dimension adds nothing here.
+concurrency:
+  group: auto-${{ github.event.client_payload.target }}
+  cancel-in-progress: true
+
 env:
   PPPOE_USERNAME: ${{ secrets.PPPOE_USERNAME }}
   PPPOE_PASSWD: ${{ secrets.PPPOE_PASSWD }}
@@ -41,6 +53,7 @@ jobs:
     runs-on: ubuntu-26.04
     
     name: Build ${{matrix.target}}
+    timeout-minutes: 350
     strategy:
       fail-fast: false
       matrix:
@@ -293,7 +306,20 @@ jobs:
               mv feeds/packages/lang.b feeds/packages/lang
               [ "$(grep "PKG_BUILD_DEPENDS" package/feeds/jell/$ipk/Makefile)" ] || mv feeds/packages/lang/node feeds/packages/lang/node.b
              fi
-             (export GIT_CEILING_DIRECTORIES="$PWD" && make package/$ipk/compile -j$(($(nproc)+1)) || make package/$ipk/compile V=s 2>&1 | tee error_$ipk.log | grep -i "Error 2" || rm -rf error_$ipk.log) || true
+             # First attempt: parallel build, output goes to the step log.
+             # On failure, retry verbosely and keep the COMPLETE log in
+             # error_$ipk.log (it is uploaded as an artifact, see below).
+             # The old pipeline `| tee error_$ipk.log | grep -i "Error 2"`
+             # threw away the real error, and `|| rm -rf error_$ipk.log`
+             # deleted the log whenever the retry output lacked "Error 2".
+             # A log is deleted only if the retry itself succeeds
+             # (transient failure, nothing to diagnose).
+             (export GIT_CEILING_DIRECTORIES="$PWD"
+              if ! make package/$ipk/compile -j$(($(nproc)+1)); then
+                if make package/$ipk/compile V=s > error_$ipk.log 2>&1; then
+                  rm -f error_$ipk.log
+                fi
+              fi) || true
              if [[ $ipk != luci-* ]]; then
               mv -f feeds/packages/lang feeds/packages/lang.b 2>/dev/null || true
               mv -f feeds/packages/lang.b/node.b feeds/packages/lang.b/node 2>/dev/null || true
@@ -336,12 +362,18 @@ jobs:
       run: df -hT
 
     - name: Generate package index
+      # if: always(): after a timeout-cancelled compile, rebuild the index
+      # from whatever packages finished, so the partial artifact still
+      # carries a usable Packages/Packages.gz or packages.adb.
+      if: always()
       run: |
         cd openwrt
         make package/index V=s
 
     - name: Organize files
+      # if: always(): assemble packages/ from a partial build too.
       id: organize
+      if: always()
       run: |
         mkdir -p packages
 
@@ -369,6 +401,121 @@ jobs:
         echo "FIRMWARE=$PWD/packages" >> $GITHUB_ENV
         Emoji=("🍂" "🐾" "🌸" "🐌" "🌿" "🐤" "💦" "💤" "💭" "⛅" "🌈" "🔥" "🍭" "🎉" "🤞" "✨" "🎁" "🎈" "🎨" "💋" "🍓" "🍕" "🍉" "💐" "🌴" "🙈" "🤡" "🍡")
         echo "EMOJI=${Emoji[$[$RANDOM % ${#Emoji[@]}]]}" >> $GITHUB_ENV
+        if [[ $(ls -l openwrt/error* 2>/dev/null | grep "^-" | wc -l) -le 0 ]]; then
+           echo "NAME=${Emoji[$[$RANDOM % ${#Emoji[@]}]]} ${{ env.date2 }} ${{matrix.target}} ${{ env.EMOJI }}" >> $GITHUB_ENV
+        else
+           echo "NAME=🌸 ${{ env.date2 }} ${{matrix.target}} 🌸" >> $GITHUB_ENV
+        fi
+
+    - name: Upload build artifacts (packages + error logs)
+      # Handoff to the publish job AND the failure-evidence archive
+      # (P0-1/P1-1). Runs even if the job is cancelled (timeout-minutes)
+      # so partial results are never lost. Unconditional: the publish job
+      # depends on this artifact (the old UPLOAD_FIRMWARE_FOR_ARTIFACT
+      # flag must not gate it). Name carries matrix.sdk: v4 artifact
+      # names must be unique per run, and the old name (date3 + target
+      # only) collided between the 24.10 and 25.12 legs. No date in the
+      # name: the build may cross midnight, the publish job must compute
+      # the same name. overwrite: true lets a re-run of the build job
+      # replace the previous attempt's artifact instead of failing on
+      # a duplicate name.
+      uses: actions/upload-artifact@main
+      if: always()
+      with:
+        name: packages-${{ matrix.target }}-${{ matrix.sdk }}
+        path: |
+          packages
+          openwrt/error*.log
+        if_no_files_found: warn
+        overwrite: true
+
+  # P0-1: publish is a separate short job. It downloads the artifact the
+  # build job uploaded and does release -> R2 -> website index -> VPS.
+  # It never compiles, so it finishes in minutes and is not exposed to
+  # the 6h job limit that used to kill the R2 upload.
+  publish:
+    # always(): run even if the build job failed or was cancelled by its
+    # timeout, so partial artifacts still get published. The owner check
+    # from the build job is repeated here so a skipped build cannot
+    # trigger a publish.
+    if: always() && (github.event.repository.owner.id == github.event.sender.id || ! github.event.sender.id)
+    needs: build
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+
+    name: Publish ${{matrix.target}} ${{matrix.sdk}}
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ["${{ github.event.client_payload.target }}"]
+        sdk: ["24.10", "25.12"]
+
+    steps:
+    - name: Checkout
+      uses: actions/checkout@main
+      with:
+        fetch-depth: 0
+
+    - name: Load Settings.ini
+      # Same env as the build job's step, minus the `sed` line that
+      # patches devices/common/custom.sh (custom.sh is never run here).
+      run: |
+        source "${GITHUB_WORKSPACE}/devices/common/settings.ini"
+        echo "REPO_URL=${REPO_URL}" >> $GITHUB_ENV
+        echo "REPO_BRANCH=${REPO_BRANCH}" >> $GITHUB_ENV
+        echo "CONFIG_FILE=${CONFIG_FILE}" >> $GITHUB_ENV
+        echo "DIY_SH=${DIY_SH}" >> $GITHUB_ENV
+        echo "FREE_UP_DISK=${FREE_UP_DISK}" >> $GITHUB_ENV
+        echo "SSH_ACTIONS=${SSH_ACTIONS}" >> $GITHUB_ENV
+        echo "UPLOAD_BIN_DIR_FOR_ARTIFACT=${UPLOAD_BIN_DIR_FOR_ARTIFACT}" >> $GITHUB_ENV
+        echo "UPLOAD_FIRMWARE_FOR_ARTIFACT=${UPLOAD_FIRMWARE_FOR_ARTIFACT}" >> $GITHUB_ENV
+        echo "UPLOAD_FIRMWARE_FOR_RELEASE=${UPLOAD_FIRMWARE_FOR_RELEASE}" >> $GITHUB_ENV
+        echo "UPLOAD_FIRMWARE_TO_COWTRANSFER=${UPLOAD_FIRMWARE_TO_COWTRANSFER}" >> $GITHUB_ENV
+        echo "UPLOAD_FIRMWARE_TO_WETRANSFER=${UPLOAD_FIRMWARE_TO_WETRANSFER}" >> $GITHUB_ENV
+        if [[ "${{matrix.target}}" == arm_* ]]; then
+        echo "REPO_TOKEN=${{ secrets.TOKEN_KENZO7 }}" >> $GITHUB_ENV
+        else
+        echo "REPO_TOKEN=${{ secrets.TOKEN_KENZO8 }}" >> $GITHUB_ENV
+        fi
+
+    - name: Get current date
+      id: date
+      run: |
+        echo "date=$(date +'%Y.%m.%d-%H/%M')" >> $GITHUB_ENV
+        echo "date2=$(date +'%Y.%m.%d')" >> $GITHUB_ENV
+        echo "date3=$(date +'%m.%d')" >> $GITHUB_ENV
+
+    - name: Download build artifacts
+      # The build job uploads packages-<target>-<sdk> (packages/ plus
+      # openwrt/error*.log). A single-artifact download extracts directly
+      # to path, so packages/ and openwrt/error*.log land exactly where
+      # the steps below expect them. continue-on-error: the build may
+      # have died before uploading anything; Prepare then marks the run
+      # empty (SKIP_R2_UPLOAD) instead of failing the job.
+      uses: actions/download-artifact@main
+      continue-on-error: true
+      if: always()
+      with:
+        name: packages-${{ matrix.target }}-${{ matrix.sdk }}
+        path: .
+
+    - name: Prepare publish inputs
+      # Recomputes what the build job's Organize step used to set
+      # (SDK_VER/FIRMWARE/EMOJI/NAME/SKIP_R2_UPLOAD): $GITHUB_ENV does
+      # not cross jobs. Tolerates a missing packages/ dir (build died
+      # before uploading any artifact): R2/index/VPS are then skipped
+      # via SKIP_R2_UPLOAD, exactly like an empty build.
+      if: always()
+      run: |
+        echo "SDK_VER=${{ matrix.sdk }}" >> $GITHUB_ENV
+        echo "FIRMWARE=$PWD/packages" >> $GITHUB_ENV
+        Emoji=("🍂" "🐾" "🌸" "🐌" "🌿" "🐤" "💦" "💤" "💭" "⛅" "🌈" "🔥" "🍭" "🎉" "🤞" "✨" "🎁" "🎈" "🎨" "💋" "🍓" "🍕" "🍉" "💐" "🌴" "🙈" "🤡" "🍡")
+        echo "EMOJI=${Emoji[$[$RANDOM % ${#Emoji[@]}]]}" >> $GITHUB_ENV
+        pkg_count=$(find packages -maxdepth 1 -type f \( -name '*.ipk' -o -name '*.apk' \) 2>/dev/null | wc -l)
+        echo "Publish packages: ${pkg_count}"
+        if [ "$pkg_count" -eq 0 ]; then
+          echo "SKIP_R2_UPLOAD=true" >> $GITHUB_ENV
+        fi
         if [[ $(ls -l openwrt/error* 2>/dev/null | grep "^-" | wc -l) -le 0 ]]; then
            echo "NAME=${Emoji[$[$RANDOM % ${#Emoji[@]}]]} ${{ env.date2 }} ${{matrix.target}} ${{ env.EMOJI }}" >> $GITHUB_ENV
         else
@@ -422,14 +569,6 @@ jobs:
         name: ${{ env.NAME }}
         tag_name: ${{ env.date }}_${{matrix.target}}
         body_path: release.txt
-
-    - name: Upload packages for artifact
-      uses: actions/upload-artifact@main
-      continue-on-error: true
-      if: env.UPLOAD_FIRMWARE_FOR_ARTIFACT == 'true'
-      with:
-        name: ${{ env.date3 }} ${{matrix.target}}
-        path: packages
 
     - name: Upload packages to Cloudflare R2
       if: ${{ ! contains(github.event.action, 'noser') && env.SKIP_R2_UPLOAD != 'true' }}
