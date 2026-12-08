@@ -27,11 +27,13 @@ rm -Rf feeds/base/package/system/!(apk|opkg|ubus|uci|ca-certificates)
 rm -Rf feeds/base/package/kernel/!(cryptodev-linux)
 #COMMENT
 
-status=$(curl -H "Authorization: token $REPO_TOKEN" -s "https://api.github.com/repos/kenzok8/jell/actions/runs" | jq -r '.workflow_runs[0].status')
-while [[ "$status" == "in_progress" || "$status" == "queued" ]];do
-echo "wait 5s"
-sleep 5
-status=$(curl -H "Authorization: token $REPO_TOKEN" -s "https://api.github.com/repos/kenzok8/jell/actions/runs" | jq -r '.workflow_runs[0].status')
+wait_jell_deadline=$((SECONDS + 3600))
+status=$(curl -H "Authorization: token $REPO_TOKEN" -s "https://api.github.com/repos/kenzok8/jell/actions/runs?per_page=1" | jq -r '.workflow_runs[0].status')
+while [[ "$status" == "in_progress" || "$status" == "queued" ]]; do
+  [ "$SECONDS" -lt "$wait_jell_deadline" ] || { echo "timed out waiting for jell after 1h (status: $status)" >&2; break; }
+  echo "wait 30s for jell ($status)"
+  sleep 30
+  status=$(curl -H "Authorization: token $REPO_TOKEN" -s "https://api.github.com/repos/kenzok8/jell/actions/runs?per_page=1" | jq -r '.workflow_runs[0].status')
 done
 
 ./scripts/feeds update -a

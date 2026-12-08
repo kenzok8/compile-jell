@@ -89,7 +89,6 @@ jobs:
         else
         echo "REPO_TOKEN=${{ secrets.TOKEN_KENZO8 }}" >> $GITHUB_ENV
         fi
-        sed -i "1a REPO_TOKEN=${{ env.REPO_TOKEN }}" ${GITHUB_WORKSPACE}/devices/common/custom.sh
 
     - name: Free disk space
       uses: coder-xiaomo/free-disk-space@main
@@ -523,9 +522,9 @@ jobs:
         Emoji=("🍂" "🐾" "🌸" "🐌" "🌿" "🐤" "💦" "💤" "💭" "⛅" "🌈" "🔥" "🍭" "🎉" "🤞" "✨" "🎁" "🎈" "🎨" "💋" "🍓" "🍕" "🍉" "💐" "🌴" "🙈" "🤡" "🍡")
         echo "EMOJI=${Emoji[$[$RANDOM % ${#Emoji[@]}]]}" >> $GITHUB_ENV
         if [[ $(ls -l openwrt/error* 2>/dev/null | grep "^-" | wc -l) -le 0 ]]; then
-           echo "NAME=${Emoji[$[$RANDOM % ${#Emoji[@]}]]} ${{ env.date2 }} ${{matrix.target}} ${{ env.EMOJI }}" >> $GITHUB_ENV
+           echo "NAME=${Emoji[$[$RANDOM % ${#Emoji[@]}]]} ${{ env.date2 }} ${{ env.SDK_VER }} ${{matrix.target}} ${{ env.EMOJI }}" >> $GITHUB_ENV
         else
-           echo "NAME=🌸 ${{ env.date2 }} ${{matrix.target}} 🌸" >> $GITHUB_ENV
+           echo "NAME=🌸 ${{ env.date2 }} ${{ env.SDK_VER }} ${{matrix.target}} 🌸" >> $GITHUB_ENV
         fi
 
     - name: Upload build artifacts (packages + error logs)
@@ -734,9 +733,9 @@ jobs:
           echo "SKIP_R2_UPLOAD=true" >> $GITHUB_ENV
         fi
         if [[ $(ls -l openwrt/error* 2>/dev/null | grep "^-" | wc -l) -le 0 ]]; then
-           echo "NAME=${Emoji[$[$RANDOM % ${#Emoji[@]}]]} ${{ env.date2 }} ${{matrix.target}} ${{ env.EMOJI }}" >> $GITHUB_ENV
+           echo "NAME=${Emoji[$[$RANDOM % ${#Emoji[@]}]]} ${{ env.date2 }} ${{ env.SDK_VER }} ${{matrix.target}} ${{ env.EMOJI }}" >> $GITHUB_ENV
         else
-           echo "NAME=🌸 ${{ env.date2 }} ${{matrix.target}} 🌸" >> $GITHUB_ENV
+           echo "NAME=🌸 ${{ env.date2 }} ${{ env.SDK_VER }} ${{matrix.target}} 🌸" >> $GITHUB_ENV
         fi
 
     - name: Upload firmware to cowtransfer
@@ -761,7 +760,7 @@ jobs:
         
     - name: Create release
       id: create_release
-      if: env.REPO_TOKEN && env.UPLOAD_FIRMWARE_FOR_RELEASE == 'true'
+      if: env.REPO_TOKEN && env.UPLOAD_FIRMWARE_FOR_RELEASE == 'true' && env.SKIP_R2_UPLOAD != 'true'
       continue-on-error: true
       run: |
         R2_BASE_URL="${{ env.R2_PUBLIC_BASE_URL }}"
@@ -775,7 +774,7 @@ jobs:
     - name: Upload packages for release
       uses: softprops/action-gh-release@v3
       continue-on-error: true
-      if: env.REPO_TOKEN && env.UPLOAD_FIRMWARE_FOR_RELEASE == 'true'
+      if: env.REPO_TOKEN && env.UPLOAD_FIRMWARE_FOR_RELEASE == 'true' && env.SKIP_R2_UPLOAD != 'true'
       env:
         GITHUB_TOKEN: ${{ secrets.TOKEN_KENZO }}
       with:
@@ -784,7 +783,7 @@ jobs:
             packages/*.apk
             openwrt/error*.log
         name: ${{ env.NAME }}
-        tag_name: ${{ env.date }}_${{matrix.target}}
+        tag_name: ${{ env.date }}_${{ env.SDK_VER }}_${{matrix.target}}
         body_path: release.txt
 
     - name: Upload packages to Cloudflare R2
@@ -815,7 +814,7 @@ jobs:
 
         echo "Verifying upload ..."
         REMOTE="r2:${{ env.R2_BUCKET }}/openwrt-feed/jell/${{ env.SDK_VER }}/${{matrix.target}}"
-        remote_files=$(rclone lsf "$REMOTE" --files-only)
+        remote_files=$(rclone lsf "$REMOTE" --files-only --fast-list)
         remote_count=$(echo "$remote_files" | grep -c . || true)
         echo "Remote has ${remote_count} files"
         [ "$remote_count" -gt 0 ] || { echo "ERROR: upload verification failed, no files at remote"; exit 1; }
@@ -848,11 +847,18 @@ jobs:
           printf '<h1>OpenWrt固件插件: /openwrt-feed/jell/%s/%s/</h1>\n' "${{ env.SDK_VER }}" "${{ matrix.target }}"
           printf '<table id="list"><thead><tr><th style="width:55%%">File Name</th><th style="width:20%%">File Size</th><th style="width:25%%">Date</th></tr></thead><tbody>\n'
           printf '<tr><td class="link"><a href="../">Parent directory/</a></td><td class="size">-</td><td class="date">-</td></tr>\n'
-          rclone lsf "$RCLONE_REMOTE/" --files-only --format pst --separator "$(printf '\t')" | sort | while IFS="$(printf '\t')" read -r name size mtime; do
-            url_name="$(jq -nr --arg name "$name" '$name|@uri')"
-            href="${LINK_PREFIX}/${url_name}"
-            printf '<tr><td class="link"><a href="%s" title="%s">%s</a></td><td class="size">%s</td><td class="date">%s</td></tr>\n' "$href" "$name" "$name" "$size" "$mtime"
-          done
+          rclone lsf "$RCLONE_REMOTE/" --files-only --fast-list --use-server-modtime --format pst --separator "$(printf '\t')" | sort | python3 -c '
+        import html, sys, urllib.parse
+        prefix = sys.argv[1]
+        for line in sys.stdin:
+            parts = line.rstrip("\n").split("\t")
+            if len(parts) < 3:
+                continue
+            name, size, mtime = parts[0], parts[1], parts[2]
+            href = prefix + "/" + urllib.parse.quote(name, safe="")
+            ename = html.escape(name, quote=True)
+            print(f"<tr><td class=\"link\"><a href=\"{href}\" title=\"{ename}\">{ename}</a></td><td class=\"size\">{html.escape(size)}</td><td class=\"date\">{html.escape(mtime)}</td></tr>")
+        ' "$LINK_PREFIX"
           printf '</tbody></table><div id="raw_include_README_md"></div>\n'
           printf '<footer><a href="https://github.com/kenzok8/openwrt_Build">GitHub仓库</a></footer>\n'
           printf '<footer><a href="https://github.com/kenzok8">作者kenzo</a></footer>\n'
@@ -876,7 +882,7 @@ jobs:
     - name: Upload website index page to VPS temp
       uses: appleboy/scp-action@master
       continue-on-error: true
-      if: env.SSH_PRIVATE_KEY && env.REMOTE_SSH_HOST && env.REMOTE_USER && ! contains(github.event.action, 'noser')
+      if: env.SSH_PRIVATE_KEY && env.REMOTE_SSH_HOST && env.REMOTE_USER && ! contains(github.event.action, 'noser') && env.SKIP_R2_UPLOAD != 'true'
       with:
         host: ${{ env.REMOTE_SSH_HOST }}
         port: ${{ env.REMOTE_PORT }}
@@ -889,7 +895,7 @@ jobs:
     - name: Install website index page
       uses: appleboy/ssh-action@master
       continue-on-error: true
-      if: env.SSH_PRIVATE_KEY && env.REMOTE_SSH_HOST && env.REMOTE_USER && env.REMOTE_HOST && ! contains(github.event.action, 'noser')
+      if: env.SSH_PRIVATE_KEY && env.REMOTE_SSH_HOST && env.REMOTE_USER && env.REMOTE_HOST && ! contains(github.event.action, 'noser') && env.SKIP_R2_UPLOAD != 'true'
       with:
         host: ${{ env.REMOTE_SSH_HOST }}
         port: ${{ env.REMOTE_PORT }}
