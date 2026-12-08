@@ -59,9 +59,10 @@ jobs:
       matrix:
         target: ["${{ github.event.client_payload.target }}"]
         sdk: ["24.10", "25.12"]
-        # Two shards per SDK so each leg stays under the 350m cap.
-        # Package names are assigned stably by cksum%2 (see Compile step).
-        shard: [1, 2]
+        # Single shard by default for daily incremental builds (avoids
+        # duplicate rust/host builds across shards and doubles concurrent
+        # targets under GitHub's 20-job cap).
+        shard: [1]
         
     steps:
     - name: Checkout
@@ -276,6 +277,48 @@ jobs:
         done
         make defconfig
 
+    - name: Compute rust/host cache key
+      id: rust_cache_key
+      run: |
+        if [ -d openwrt/feeds/packages/lang/rust ]; then
+          rhash=$(find openwrt/feeds/packages/lang/rust -type f | sort | xargs sha256sum | sha256sum | awk '{print $1}')
+          echo "key=rust-host-v1-${{ matrix.sdk }}-${{ matrix.target }}-${rhash:0:16}" >> "$GITHUB_OUTPUT"
+        else
+          echo "key=" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Restore rust/host cache
+      id: rust_cache
+      if: steps.rust_cache_key.outputs.key != ''
+      uses: actions/cache/restore@v6
+      with:
+        path: _rust_host_cache
+        key: ${{ steps.rust_cache_key.outputs.key }}
+
+    - name: Unpack cached rust/host
+      if: steps.rust_cache.outputs.cache-hit == 'true'
+      run: |
+        set -euo pipefail
+        if [ -f _rust_host_cache/rust-host.tar.zst ] && [ -f _rust_host_cache/rust-stamps.tar ]; then
+          tar -C openwrt/staging_dir/host --zstd -xf _rust_host_cache/rust-host.tar.zst
+          tar -C openwrt -xf _rust_host_cache/rust-stamps.tar
+          if [ -x openwrt/staging_dir/host/bin/rustc ] && openwrt/staging_dir/host/bin/rustc --version; then
+            for d in openwrt/build_dir/host/rustc-*; do
+              [ -d "$d" ] || continue
+              touch "$d"/.prepared* 2>/dev/null || true
+              touch "$d/.configured" "$d/.built"
+            done
+            for st in openwrt/staging_dir/hostpkg/stamp/.rust_installed openwrt/staging_dir/host/stamp/.rust_installed; do
+              [ -f "$st" ] && touch "$st"
+            done
+            echo "Restored rust/host from cache successfully"
+          else
+            echo "WARNING: cached rustc verification failed, falling back to full build"
+            rm -rf openwrt/build_dir/host/rustc-* openwrt/staging_dir/hostpkg/stamp/.rust_installed openwrt/staging_dir/host/stamp/.rust_installed
+          fi
+        fi
+        rm -rf _rust_host_cache
+
     - name: SSH connection to Actions
       uses: kenzok78/debugger-action@master
       if: contains(github.event.action, 'ssh')
@@ -304,7 +347,7 @@ jobs:
           # Shard assignment: stable by package-name cksum so the same
           # package always lands on the same shard across runs.
           SHARD="${{ matrix.shard }}"
-          SHARD_COUNT=2
+          SHARD_COUNT=1
           function in_this_shard(){
             local pkg="$1"
             local h
@@ -379,8 +422,52 @@ jobs:
           fi
         echo "status=success" >> $GITHUB_ENV
 
+    - name: Pack rust/host cache
+      id: rust_cache_pack
+      if: always() && steps.rust_cache_key.outputs.key != '' && steps.rust_cache.outputs.cache-hit != 'true'
+      run: |
+        set -euo pipefail
+        HOST_DIR="$PWD/openwrt/staging_dir/host"
+        if [ -f openwrt/staging_dir/hostpkg/stamp/.rust_installed ] || [ -f "$HOST_DIR/stamp/.rust_installed" ]; then
+          if [ -x "$HOST_DIR/bin/rustc" ] && ls "$HOST_DIR"/lib/rustlib/manifest-* >/dev/null 2>&1; then
+            mkdir -p _rust_host_cache
+            grep -h '^file:' "$HOST_DIR"/lib/rustlib/manifest-* \
+              | sed -e 's|^file:||' -e "s|^$HOST_DIR/||" \
+              | sort -u \
+              | while IFS= read -r f; do
+                  case "$f" in lib/rustlib/*) continue ;; esac
+                  if [ -e "$HOST_DIR/$f" ] || [ -L "$HOST_DIR/$f" ]; then
+                    printf '%s\n' "$f"
+                  fi
+                done > /tmp/rust_files.list
+            tar -C "$HOST_DIR" --zstd -cf _rust_host_cache/rust-host.tar.zst -T /tmp/rust_files.list lib/rustlib
+            rm -f /tmp/rust_files.list
+            (
+              cd openwrt
+              shopt -s nullglob
+              stamps=( build_dir/host/rustc-*/.prepared* build_dir/host/rustc-*/.configured build_dir/host/rustc-*/.built staging_dir/hostpkg/stamp/.rust_installed staging_dir/host/stamp/.rust_installed )
+              if [ ${#stamps[@]} -gt 0 ]; then
+                tar -cf "$OLDPWD/_rust_host_cache/rust-stamps.tar" "${stamps[@]}"
+              fi
+            )
+            ls -lh _rust_host_cache/
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+        fi
+
+    - name: Save rust/host cache
+      if: always() && steps.rust_cache_pack.outputs.ready == 'true'
+      uses: actions/cache/save@v6
+      continue-on-error: true
+      with:
+        path: _rust_host_cache
+        key: ${{ steps.rust_cache_key.outputs.key }}
+
     - name: Check space usage
-      run: df -hT
+      if: always()
+      run: |
+        rm -rf _rust_host_cache
+        df -hT
 
     - name: Generate package index
       # if: always(): after a timeout-cancelled compile, rebuild the index
