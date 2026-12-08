@@ -90,29 +90,13 @@ jobs:
         echo "REPO_TOKEN=${{ secrets.TOKEN_KENZO8 }}" >> $GITHUB_ENV
         fi
 
-    - name: Free disk space
-      uses: coder-xiaomo/free-disk-space@main
-      with:
-        tool-cache: false
-        android: true
-        dotnet: true
-        haskell: true
-        large-packages: true
-        docker-images: true
-        swap-storage: true
-
     - name: Aggressive disk cleanup + diagnostics
       run: |
         echo "=== Disk before cleanup ==="
         df -hT
-        sudo rm -rf /usr/local/lib/android || true
-        sudo rm -rf /usr/share/dotnet || true
-        sudo rm -rf /opt/ghc || true
-        sudo rm -rf /usr/local/share/boost || true
-        sudo rm -rf /usr/local/.ghcup || true
-        sudo rm -rf /opt/hostedtoolcache/CodeQL || true
+        sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/.ghcup /opt/hostedtoolcache/CodeQL || true
+        sudo swapoff -a && sudo rm -f /mnt/swapfile || true
         sudo docker system prune -af --volumes || true
-        sudo apt-get -qq autoremove --purge || true
         sudo apt-get -qq clean || true
         echo "=== Disk after cleanup ==="
         df -hT
@@ -123,11 +107,25 @@ jobs:
       run: |
         sudo -E apt-get -qq update
         sudo -E apt-get -qq install build-essential libncurses-dev zlib1g-dev gawk git \
-        gettext libssl-dev xsltproc rsync wget unzip \
+        gettext libssl-dev xsltproc rsync wget unzip rclone zstd \
         llvm python3-pyelftools libpython3-dev aria2 jq qemu-utils rename \
         libelf-dev libgmp3-dev libmpc-dev libfuse-dev bc autopoint cups-ppdc
         sudo -E apt-get -qq autoremove --purge
         sudo -E apt-get -qq clean
+        if [ -n "${{ env.R2_ACCESS_KEY_ID }}" ] && [ -n "${{ env.R2_SECRET_ACCESS_KEY }}" ] && [ -n "${{ env.R2_BUCKET }}" ] && [ -n "${R2_ENDPOINT:-}" ]; then
+          mkdir -p ~/.config/rclone
+          cat > ~/.config/rclone/rclone.conf <<EOF
+        [r2]
+        type = s3
+        provider = Cloudflare
+        access_key_id = ${{ env.R2_ACCESS_KEY_ID }}
+        secret_access_key = ${{ env.R2_SECRET_ACCESS_KEY }}
+        endpoint = ${R2_ENDPOINT}
+        acl = private
+        no_check_bucket = true
+        EOF
+          echo "R2_CACHE_ENABLED=true" >> $GITHUB_ENV
+        fi
 
     - name: Get current date
       id: date
@@ -154,11 +152,39 @@ jobs:
         echo "REPO_BRANCH=$REPO_BRANCH" >> $GITHUB_ENV
         echo "FEEDS_BRANCH=$FEEDS_BRANCH" >> $GITHUB_ENV
         dl_sdk() {
+          local url="$1"
+          local r2_sdk="r2:${{ env.R2_BUCKET }}/sdk-cache/${SDK_VER}/${{ matrix.target }}/sdk.tar.zst"
+          if [ "${R2_CACHE_ENABLED:-}" = "true" ]; then
+            local use_cache="true"
+            if [ "$SDK_VER" = "24.10" ]; then
+              local mtime m_epoch now_epoch
+              mtime="$(rclone lsf "$r2_sdk" --use-server-modtime --format t 2>/dev/null | head -n 1 || true)"
+              if [ -n "$mtime" ]; then
+                m_epoch="$(date -d "$mtime" +%s 2>/dev/null || echo 0)"
+                now_epoch="$(date +%s)"
+                [ $((now_epoch - m_epoch)) -lt 604800 ] || use_cache="false"
+              else
+                use_cache="false"
+              fi
+            fi
+            if [ "$use_cache" = "true" ] && rclone copyto "$r2_sdk" sdk.tar.zst 2>/dev/null; then
+              if zstd -tq sdk.tar.zst 2>/dev/null; then
+                echo "Restored sdk.tar.zst from R2 cache ($r2_sdk)"
+                return 0
+              fi
+              echo "WARNING: cached sdk.tar.zst failed integrity check, re-downloading upstream"
+              rm -f sdk.tar.zst
+            fi
+          fi
           aria2c -x 8 -s 8 -k 1M --continue=true --allow-overwrite=true --auto-file-renaming=false \
             --max-tries=5 --retry-wait=10 --connect-timeout=30 --timeout=60 --summary-interval=30 \
-            -o sdk.tar.zst "$1" \
+            -o sdk.tar.zst "$url" \
           || curl --http1.1 -C - --retry 8 --retry-delay 10 --retry-all-errors \
-            --connect-timeout 30 --speed-time 60 --speed-limit 10240 -fL -o sdk.tar.zst "$1"
+            --connect-timeout 30 --speed-time 60 --speed-limit 10240 -fL -o sdk.tar.zst "$url"
+          zstd -tq sdk.tar.zst
+          if [ "${R2_CACHE_ENABLED:-}" = "true" ]; then
+            rclone copyto sdk.tar.zst "$r2_sdk" --checksum || echo "WARNING: failed to populate R2 sdk cache"
+          fi
         }
         if [ ${{matrix.target}} == "mipsel_24kc" ]; then
             dl_sdk "https://downloads.openwrt.org/releases/$REPO_BRANCH/targets/ramips/mt7621/openwrt-sdk-$REPO_BRANCH-ramips-mt7621_gcc-${GCC}_musl.Linux-x86_64.tar.zst"
@@ -281,47 +307,47 @@ jobs:
         done
         make defconfig
 
-    - name: Compute rust/host cache key
-      id: rust_cache_key
-      run: |
-        if [ -d openwrt/feeds/packages/lang/rust ]; then
-          rhash=$(find openwrt/feeds/packages/lang/rust -type f | sort | xargs sha256sum | sha256sum | awk '{print $1}')
-          echo "key=rust-host-v1-${{ matrix.sdk }}-${{ matrix.target }}-${rhash:0:16}" >> "$GITHUB_OUTPUT"
-        else
-          echo "key=" >> "$GITHUB_OUTPUT"
-        fi
-
-    - name: Restore rust/host cache
+    - name: Restore rust/host cache from R2
       id: rust_cache
-      if: steps.rust_cache_key.outputs.key != ''
-      uses: actions/cache/restore@v6
-      with:
-        path: _rust_host_cache
-        key: ${{ steps.rust_cache_key.outputs.key }}
-
-    - name: Unpack cached rust/host
-      if: steps.rust_cache.outputs.cache-hit == 'true'
       run: |
         set -euo pipefail
-        if [ -f _rust_host_cache/rust-host.tar.zst ] && [ -f _rust_host_cache/rust-stamps.tar ]; then
-          tar -C openwrt/staging_dir/host --zstd -xf _rust_host_cache/rust-host.tar.zst
-          tar -C openwrt -xf _rust_host_cache/rust-stamps.tar
-          if [ -x openwrt/staging_dir/host/bin/rustc ] && openwrt/staging_dir/host/bin/rustc --version; then
-            for d in openwrt/build_dir/host/rustc-*; do
-              [ -d "$d" ] || continue
-              touch "$d"/.prepared* 2>/dev/null || true
-              touch "$d/.configured" "$d/.built"
-            done
-            for st in openwrt/staging_dir/hostpkg/stamp/.rust_installed openwrt/staging_dir/host/stamp/.rust_installed; do
-              [ -f "$st" ] && touch "$st"
-            done
-            echo "Restored rust/host from cache successfully"
-          else
-            echo "WARNING: cached rustc verification failed, falling back to full build"
-            rm -rf openwrt/build_dir/host/rustc-* openwrt/staging_dir/hostpkg/stamp/.rust_installed openwrt/staging_dir/host/stamp/.rust_installed
-          fi
+        if [ ! -d openwrt/feeds/packages/lang/rust ]; then
+          echo "key=" >> "$GITHUB_OUTPUT"
+          echo "hit=false" >> "$GITHUB_OUTPUT"
+          exit 0
         fi
-        rm -rf _rust_host_cache
+        rhash=$(find openwrt/feeds/packages/lang/rust -type f | sort | xargs sha256sum | sha256sum | awk '{print $1}')
+        key="rust-host-v1-${{ matrix.sdk }}-${{ matrix.target }}-${rhash:0:16}"
+        echo "key=${key}" >> "$GITHUB_OUTPUT"
+        hit="false"
+        if [ "${R2_CACHE_ENABLED:-}" = "true" ]; then
+          r2_dir="r2:${{ env.R2_BUCKET }}/toolchain-cache/${key}"
+          mkdir -p _rust_host_cache
+          if rclone copyto "${r2_dir}/rust-host.tar.zst" _rust_host_cache/rust-host.tar.zst 2>/dev/null \
+             && rclone copyto "${r2_dir}/rust-stamps.tar" _rust_host_cache/rust-stamps.tar 2>/dev/null; then
+            tar -C openwrt/staging_dir/host --zstd -xf _rust_host_cache/rust-host.tar.zst
+            tar -C openwrt -xf _rust_host_cache/rust-stamps.tar
+            if [ -x openwrt/staging_dir/host/bin/rustc ] && openwrt/staging_dir/host/bin/rustc --version; then
+              for d in openwrt/build_dir/host/rustc-*; do
+                [ -d "$d" ] || continue
+                touch "$d"/.prepared* 2>/dev/null || true
+                touch "$d/.configured" "$d/.built"
+              done
+              for st in openwrt/staging_dir/hostpkg/stamp/.rust_installed openwrt/staging_dir/host/stamp/.rust_installed; do
+                [ -f "$st" ] && touch "$st"
+              done
+              hit="true"
+              echo "Restored rust/host from R2 cache (${key})"
+            else
+              echo "WARNING: cached rustc verification failed, falling back to full build"
+              rm -rf openwrt/build_dir/host/rustc-* openwrt/staging_dir/hostpkg/stamp/.rust_installed openwrt/staging_dir/host/stamp/.rust_installed
+            fi
+          else
+            echo "No R2 rust/host cache for ${key}"
+          fi
+          rm -rf _rust_host_cache
+        fi
+        echo "hit=${hit}" >> "$GITHUB_OUTPUT"
 
     - name: SSH connection to Actions
       uses: kenzok78/debugger-action@master
@@ -387,11 +413,12 @@ jobs:
               rm -rf package/feeds/jell/$ipk
              fi
             }
+          selected_pkgs=()
           for ipk in $(ls jell.b | grep -E "$fpkg"); do
             echo $ipk
             if [[ "$fpkg" && ! "$during" ]]; then
               if in_this_shard "$ipk"; then
-                comp
+                selected_pkgs+=( "$ipk" )
               else
                 echo "skip $ipk (shard ${SHARD}/${SHARD_COUNT})"
               fi
@@ -409,26 +436,57 @@ jobs:
                 durings=`echo "$during*60*60*24" | bc`
                 if [[ $(($gitdate + ${durings%.*})) -gt $now && $ipk != luci-base && $ipk != luci-mod-* ]]; then
                   echo "$((($now - $gitdate)/60/60))" || true
-                  echo "$ipk" >> ipk.txt
+                  if in_this_shard "$ipk"; then
+                    selected_pkgs+=( "$ipk" )
+                  else
+                    echo "skip $ipk (shard ${SHARD}/${SHARD_COUNT})"
+                  fi
                 fi
               fi
             fi
           done
-          if [ -f ipk.txt ]; then
-              for ipk in $(cat ipk.txt)
-              do
-                if in_this_shard "$ipk"; then
-                  comp
-                else
-                  echo "skip $ipk (shard ${SHARD}/${SHARD_COUNT})"
-                fi
+
+          luci_pkgs=()
+          other_pkgs=()
+          for ipk in "${selected_pkgs[@]}"; do
+            if [[ $ipk == luci-* ]]; then
+              luci_pkgs+=( "$ipk" )
+            else
+              other_pkgs+=( "$ipk" )
+            fi
+          done
+
+          # Batch-compile pure LuCI packages in groups of 40 to avoid hundreds
+          # of repeated OpenWrt make metadata startups; any failed batch falls
+          # back to per-package comp() so error_$ipk.log is preserved.
+          if [ ${#luci_pkgs[@]} -gt 0 ]; then
+            cp -rf jell.b/luci-lib-* package/feeds/jell/ 2>/dev/null || true
+            LUCI_BATCH=40
+            for ((i=0; i<${#luci_pkgs[@]}; i+=LUCI_BATCH)); do
+              batch=( "${luci_pkgs[@]:i:LUCI_BATCH}" )
+              targets=()
+              for ipk in "${batch[@]}"; do
+                cp -rf "jell.b/$ipk" package/feeds/jell/
+                targets+=( "package/$ipk/compile" )
               done
+              echo "batch compile ${#batch[@]} luci packages ($((i+1))..$((i+${#batch[@]}))/${#luci_pkgs[@]})"
+              if ! (export GIT_CEILING_DIRECTORIES="$PWD"; make "${targets[@]}" -j$(($(nproc)+1))); then
+                echo "luci batch failed, falling back to per-package retry..."
+                for ipk in "${batch[@]}"; do
+                  comp
+                done
+              fi
+            done
           fi
+
+          for ipk in "${other_pkgs[@]}"; do
+            comp
+          done
         echo "status=success" >> $GITHUB_ENV
 
-    - name: Pack rust/host cache
-      id: rust_cache_pack
-      if: always() && steps.rust_cache_key.outputs.key != '' && steps.rust_cache.outputs.cache-hit != 'true'
+    - name: Save rust/host cache to R2
+      if: always() && env.R2_CACHE_ENABLED == 'true' && steps.rust_cache.outputs.key != '' && steps.rust_cache.outputs.hit != 'true'
+      continue-on-error: true
       run: |
         set -euo pipefail
         HOST_DIR="$PWD/openwrt/staging_dir/host"
@@ -455,17 +513,22 @@ jobs:
               fi
             )
             ls -lh _rust_host_cache/
-            echo "ready=true" >> "$GITHUB_OUTPUT"
+            key="${{ steps.rust_cache.outputs.key }}"
+            r2_base="r2:${{ env.R2_BUCKET }}/toolchain-cache"
+            rclone copy _rust_host_cache/ "${r2_base}/${key}/" --checksum
+            echo "Saved rust/host cache to R2 (${key})"
+            # Prune older rust/host caches for the same (sdk, target) so R2 stays lean.
+            prefix="rust-host-v1-${{ matrix.sdk }}-${{ matrix.target }}-"
+            for old in $(rclone lsf "${r2_base}/" --dirs-only 2>/dev/null | sed 's:/$::' || true); do
+              case "$old" in
+                "${prefix}"*)
+                  [ "$old" = "$key" ] || rclone purge "${r2_base}/${old}" || true
+                  ;;
+              esac
+            done
           fi
         fi
-
-    - name: Save rust/host cache
-      if: always() && steps.rust_cache_pack.outputs.ready == 'true'
-      uses: actions/cache/save@v6
-      continue-on-error: true
-      with:
-        path: _rust_host_cache
-        key: ${{ steps.rust_cache_key.outputs.key }}
+        rm -rf _rust_host_cache
 
     - name: Check space usage
       if: always()
