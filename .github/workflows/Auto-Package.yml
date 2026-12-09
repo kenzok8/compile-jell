@@ -376,6 +376,39 @@ jobs:
         df -hT
         du -h -d1 openwrt 2>/dev/null | sort -hr | head -30 || true
 
+    # On cache miss, build rust/host first via one small package that
+    # depends on it, then save the cache immediately. The full compile
+    # below can hit the 350-min job timeout before rust/host is even
+    # installed (observed 2026-12-09), so a save that only runs after
+    # Compile may never seed the cache. dns2socks-rust is the smallest
+    # jell package with PKG_BUILD_DEPENDS:=rust/host and no other deps.
+    - name: Pre-build rust/host via dns2socks-rust (cache miss)
+      if: env.R2_CACHE_ENABLED == 'true' && steps.rust_cache.outputs.key != '' && steps.rust_cache.outputs.hit != 'true'
+      continue-on-error: true
+      run: |
+        cd openwrt
+        ipk=dns2socks-rust
+        restore_tree() {
+          mv -f feeds/packages/lang feeds/packages/lang.b 2>/dev/null || true
+          mv -f feeds/packages/lang.b/node.b feeds/packages/lang.b/node 2>/dev/null || true
+          mv -f feeds/packages feeds/packages.b 2>/dev/null || true
+          rm -rf package/feeds/jell/$ipk
+        }
+        trap restore_tree EXIT
+        cp -rf jell.b/$ipk package/feeds/jell/
+        mv -f feeds/packages.b feeds/packages
+        mv feeds/packages/lang.b feeds/packages/lang
+        export GIT_CEILING_DIRECTORIES="$PWD"
+        make package/$ipk/compile -j$(($(nproc)+1))
+
+    - name: Save rust/host cache to R2 (early)
+      if: env.R2_CACHE_ENABLED == 'true' && steps.rust_cache.outputs.key != '' && steps.rust_cache.outputs.hit != 'true'
+      continue-on-error: true
+      env:
+        RUST_CACHE_KEY: ${{ steps.rust_cache.outputs.key }}
+        TARGET: ${{ matrix.target }}
+      run: bash scripts/save-rust-cache.sh
+
     - name: Compile the firmware
       run: |
         cd openwrt
@@ -495,48 +528,10 @@ jobs:
     - name: Save rust/host cache to R2
       if: always() && env.R2_CACHE_ENABLED == 'true' && steps.rust_cache.outputs.key != '' && steps.rust_cache.outputs.hit != 'true'
       continue-on-error: true
-      run: |
-        set -euo pipefail
-        HOST_DIR="$PWD/openwrt/staging_dir/host"
-        if [ -f openwrt/staging_dir/hostpkg/stamp/.rust_installed ] || [ -f "$HOST_DIR/stamp/.rust_installed" ]; then
-          if [ -x "$HOST_DIR/bin/rustc" ] && ls "$HOST_DIR"/lib/rustlib/manifest-* >/dev/null 2>&1; then
-            mkdir -p _rust_host_cache
-            grep -h '^file:' "$HOST_DIR"/lib/rustlib/manifest-* \
-              | sed -e 's|^file:||' -e "s|^$HOST_DIR/||" \
-              | sort -u \
-              | while IFS= read -r f; do
-                  case "$f" in lib/rustlib/*) continue ;; esac
-                  if [ -e "$HOST_DIR/$f" ] || [ -L "$HOST_DIR/$f" ]; then
-                    printf '%s\n' "$f"
-                  fi
-                done > /tmp/rust_files.list
-            tar -C "$HOST_DIR" --zstd -cf _rust_host_cache/rust-host.tar.zst -T /tmp/rust_files.list lib/rustlib
-            rm -f /tmp/rust_files.list
-            (
-              cd openwrt
-              shopt -s nullglob
-              stamps=( build_dir/host/rustc-*/.prepared* build_dir/host/rustc-*/.configured build_dir/host/rustc-*/.built staging_dir/hostpkg/stamp/.rust_installed staging_dir/host/stamp/.rust_installed )
-              if [ ${#stamps[@]} -gt 0 ]; then
-                tar -cf "$OLDPWD/_rust_host_cache/rust-stamps.tar" "${stamps[@]}"
-              fi
-            )
-            ls -lh _rust_host_cache/
-            key="${{ steps.rust_cache.outputs.key }}"
-            r2_base="r2:${{ env.R2_BUCKET }}/toolchain-cache"
-            rclone copy _rust_host_cache/ "${r2_base}/${key}/" --checksum
-            echo "Saved rust/host cache to R2 (${key})"
-            # Prune older rust/host caches for the same (sdk, target) so R2 stays lean.
-            prefix="rust-host-v1-${{ matrix.sdk }}-${{ matrix.target }}-"
-            for old in $(rclone lsf "${r2_base}/" --dirs-only 2>/dev/null | sed 's:/$::' || true); do
-              case "$old" in
-                "${prefix}"*)
-                  [ "$old" = "$key" ] || rclone purge "${r2_base}/${old}" || true
-                  ;;
-              esac
-            done
-          fi
-        fi
-        rm -rf _rust_host_cache
+      env:
+        RUST_CACHE_KEY: ${{ steps.rust_cache.outputs.key }}
+        TARGET: ${{ matrix.target }}
+      run: bash scripts/save-rust-cache.sh
 
     - name: Check space usage
       if: always()
