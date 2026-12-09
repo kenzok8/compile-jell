@@ -8,7 +8,18 @@
 
 name: Auto-Packages
 
-on: 
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: 'Target arch (seed mode)'
+        required: false
+        default: 'x86_64'
+      seed_only:
+        description: 'Only build dns2socks-rust to seed rust/host R2 cache, skip full compile/publish'
+        type: boolean
+        required: false
+        default: false
   repository_dispatch:
   # push: 
   #   branches:
@@ -25,7 +36,7 @@ on:
 # at workflow level, and one dispatch is one target x both SDKs anyway,
 # so the sdk dimension adds nothing here.
 concurrency:
-  group: auto-${{ github.event.client_payload.target }}
+  group: auto-${{ github.event.client_payload.target || inputs.target }}
   cancel-in-progress: true
 
 env:
@@ -57,7 +68,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: ["${{ github.event.client_payload.target }}"]
+        target: ["${{ github.event.client_payload.target || inputs.target }}"]
         sdk: ["24.10", "25.12"]
         # Single shard by default for daily incremental builds (avoids
         # duplicate rust/host builds across shards and doubles concurrent
@@ -409,7 +420,32 @@ jobs:
         TARGET: ${{ matrix.target }}
       run: bash scripts/save-rust-cache.sh
 
+    - name: Verify rust/host cache seeded (seed mode)
+      if: ${{ inputs.seed_only }}
+      env:
+        RUST_CACHE_KEY: ${{ steps.rust_cache.outputs.key }}
+        RUST_CACHE_HIT: ${{ steps.rust_cache.outputs.hit }}
+      run: |
+        echo "key=${RUST_CACHE_KEY} hit=${RUST_CACHE_HIT}"
+        ls -la openwrt/staging_dir/host/stamp/ openwrt/staging_dir/hostpkg/stamp/ 2>/dev/null || true
+        ls -la openwrt/staging_dir/host/bin/rustc 2>/dev/null || echo "no rustc in staging_dir/host/bin"
+        ls openwrt/staging_dir/host/lib/rustlib/manifest-* 2>/dev/null || echo "no rustlib manifest"
+        if [ "${RUST_CACHE_HIT}" = "true" ]; then
+          echo "Cache already present, nothing to seed."
+          exit 0
+        fi
+        echo "=== R2 toolchain-cache/${RUST_CACHE_KEY}/ ==="
+        rclone lsf "r2:${R2_BUCKET}/toolchain-cache/${RUST_CACHE_KEY}/" --format "sp" || true
+        for f in rust-host.tar.zst rust-stamps.tar; do
+          if ! rclone lsf "r2:${R2_BUCKET}/toolchain-cache/${RUST_CACHE_KEY}/${f}" >/dev/null 2>&1; then
+            echo "MISSING in R2: ${f}"
+            exit 1
+          fi
+        done
+        echo "Cache seeded and verified in R2."
+
     - name: Compile the firmware
+      if: ${{ !inputs.seed_only }}
       run: |
         cd openwrt
           echo -e "$(($(nproc)+1)) thread compile"
@@ -526,7 +562,7 @@ jobs:
         echo "status=success" >> $GITHUB_ENV
 
     - name: Save rust/host cache to R2
-      if: always() && env.R2_CACHE_ENABLED == 'true' && steps.rust_cache.outputs.key != '' && steps.rust_cache.outputs.hit != 'true'
+      if: always() && !inputs.seed_only && env.R2_CACHE_ENABLED == 'true' && steps.rust_cache.outputs.key != '' && steps.rust_cache.outputs.hit != 'true'
       continue-on-error: true
       env:
         RUST_CACHE_KEY: ${{ steps.rust_cache.outputs.key }}
@@ -534,7 +570,7 @@ jobs:
       run: bash scripts/save-rust-cache.sh
 
     - name: Check space usage
-      if: always()
+      if: always() && !inputs.seed_only
       run: |
         rm -rf _rust_host_cache
         df -hT
@@ -543,7 +579,7 @@ jobs:
       # if: always(): after a timeout-cancelled compile, rebuild the index
       # from whatever packages finished, so the partial artifact still
       # carries a usable Packages/Packages.gz or packages.adb.
-      if: always()
+      if: always() && !inputs.seed_only
       run: |
         cd openwrt
         make package/index V=s
@@ -551,7 +587,7 @@ jobs:
     - name: Organize files
       # if: always(): assemble packages/ from a partial build too.
       id: organize
-      if: always()
+      if: always() && !inputs.seed_only
       run: |
         mkdir -p packages
 
@@ -606,7 +642,7 @@ jobs:
       # job replace the previous attempt's artifact instead of failing
       # on a duplicate name.
       uses: actions/upload-artifact@main
-      if: always()
+      if: always() && !inputs.seed_only
       with:
         # Per-shard name: publish merges packages-<target>-<sdk>-s* below.
         name: packages-${{ matrix.target }}-${{ matrix.sdk }}-s${{ matrix.shard }}
@@ -626,7 +662,7 @@ jobs:
     # timeout, so partial artifacts still get published. The owner check
     # from the build job is repeated here so a skipped build cannot
     # trigger a publish.
-    if: always() && (github.event.repository.owner.id == github.event.sender.id || ! github.event.sender.id)
+    if: always() && !inputs.seed_only && (github.event.repository.owner.id == github.event.sender.id || ! github.event.sender.id)
     needs: build
     runs-on: ubuntu-26.04
     timeout-minutes: 60
@@ -635,7 +671,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: ["${{ github.event.client_payload.target }}"]
+        target: ["${{ github.event.client_payload.target || inputs.target }}"]
         sdk: ["24.10", "25.12"]
 
     steps:
