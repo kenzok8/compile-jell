@@ -333,7 +333,14 @@ jobs:
         hit="false"
         if [ "${R2_CACHE_ENABLED:-}" = "true" ]; then
           r2_dir="r2:${{ env.R2_BUCKET }}/toolchain-cache/${key}"
-          mkdir -p _rust_host_cache openwrt/staging_dir/host
+          # rust installs to staging_dir/target-<arch>_<libc>/host, not
+          # staging_dir/host (see save-rust-cache.sh). The glob matches
+          # nothing before the first build, so fall back to the
+          # matrix target name for the mkdir/tar target.
+          rust_host_dir=""
+          for d in openwrt/staging_dir/target-*/host; do [ -d "$d" ] && rust_host_dir="$d" && break; done
+          [ -n "$rust_host_dir" ] || rust_host_dir="openwrt/staging_dir/target-${{ matrix.target }}_musl/host"
+          mkdir -p _rust_host_cache "$rust_host_dir"
           # rclone copyto exits 0 on a missing object (observed 2026-12-08:
           # every Auto-Packages build died here on cache miss), so do not
           # trust its exit code alone: --error-on-no-transfer plus a
@@ -344,22 +351,22 @@ jobs:
              && rclone copyto --error-on-no-transfer "${r2_dir}/rust-stamps.tar" _rust_host_cache/rust-stamps.tar \
              && [ -s _rust_host_cache/rust-host.tar.zst ] \
              && [ -s _rust_host_cache/rust-stamps.tar ]; then
-            if tar -C openwrt/staging_dir/host --zstd -xf _rust_host_cache/rust-host.tar.zst \
+            if tar -C "$rust_host_dir" --zstd -xf _rust_host_cache/rust-host.tar.zst \
                && tar -C openwrt -xf _rust_host_cache/rust-stamps.tar \
-               && [ -x openwrt/staging_dir/host/bin/rustc ] && openwrt/staging_dir/host/bin/rustc --version; then
-              for d in openwrt/build_dir/host/rustc-*; do
+               && [ -x "$rust_host_dir/bin/rustc" ] && "$rust_host_dir/bin/rustc" --version; then
+              for d in openwrt/build_dir/target-*/host/rustc-*; do
                 [ -d "$d" ] || continue
                 touch "$d"/.prepared* 2>/dev/null || true
                 touch "$d/.configured" "$d/.built"
               done
-              for st in openwrt/staging_dir/hostpkg/stamp/.rust_installed openwrt/staging_dir/host/stamp/.rust_installed; do
+              for st in openwrt/staging_dir/hostpkg/stamp/.rust_installed; do
                 [ -f "$st" ] && touch "$st"
               done
               hit="true"
               echo "Restored rust/host from R2 cache (${key})"
             else
               echo "WARNING: cached rust/host restore failed, falling back to full build"
-              rm -rf openwrt/build_dir/host/rustc-* openwrt/staging_dir/hostpkg/stamp/.rust_installed openwrt/staging_dir/host/stamp/.rust_installed
+              rm -rf openwrt/build_dir/target-*/host/rustc-* openwrt/staging_dir/hostpkg/stamp/.rust_installed
             fi
           else
             echo "No R2 rust/host cache for ${key}"
@@ -421,15 +428,15 @@ jobs:
       if: ${{ always() && inputs.seed_only }}
       run: |
         echo "=== build/dist (what Host/Install would unpack) ==="
-        ls -lh openwrt/build_dir/host/rustc-*/build/dist/ 2>/dev/null || echo "no build/dist"
-        echo "=== staging_dir/host/bin ==="
-        ls -lh openwrt/staging_dir/host/bin/ 2>/dev/null | head -30 || echo "no staging_dir/host/bin"
+        ls -lh openwrt/build_dir/target-*/host/rustc-*/build/dist/ 2>/dev/null || echo "no build/dist"
+        echo "=== staging_dir/target-*/host/bin ==="
+        ls -lh openwrt/staging_dir/target-*/host/bin/ 2>/dev/null | grep -E "rustc|cargo" || echo "no rustc/cargo in target host bin"
         echo "=== rustc host build stamps ==="
-        ls -la openwrt/build_dir/host/rustc-*/.prepared* openwrt/build_dir/host/rustc-*/.configured openwrt/build_dir/host/rustc-*/.built 2>/dev/null || echo "no host build stamps"
+        ls -la openwrt/build_dir/target-*/host/rustc-*/.prepared* openwrt/build_dir/target-*/host/rustc-*/.configured openwrt/build_dir/target-*/host/rustc-*/.built 2>/dev/null || echo "no host build stamps"
         echo "=== install stamps ==="
-        ls -la openwrt/staging_dir/hostpkg/stamp/.rust_installed openwrt/staging_dir/host/stamp/.rust_installed 2>/dev/null || echo "no install stamp"
+        ls -la openwrt/staging_dir/hostpkg/stamp/.rust_installed 2>/dev/null || echo "no install stamp"
         echo "=== sizes ==="
-        du -sh openwrt/staging_dir/host openwrt/build_dir/host/rustc-*/build 2>/dev/null || true
+        du -sh openwrt/staging_dir/target-*/host openwrt/build_dir/target-*/host/rustc-*/build 2>/dev/null || true
 
     - name: Save rust/host cache to R2 (early)
       if: env.R2_CACHE_ENABLED == 'true' && steps.rust_cache.outputs.key != '' && steps.rust_cache.outputs.hit != 'true'
@@ -447,9 +454,9 @@ jobs:
         RUST_CACHE_HIT: ${{ steps.rust_cache.outputs.hit }}
       run: |
         echo "key=${RUST_CACHE_KEY} hit=${RUST_CACHE_HIT}"
-        ls -la openwrt/staging_dir/host/stamp/ openwrt/staging_dir/hostpkg/stamp/ 2>/dev/null || true
-        ls -la openwrt/staging_dir/host/bin/rustc 2>/dev/null || echo "no rustc in staging_dir/host/bin"
-        ls openwrt/staging_dir/host/lib/rustlib/manifest-* 2>/dev/null || echo "no rustlib manifest"
+        ls -la openwrt/staging_dir/target-*/host/stamp/ openwrt/staging_dir/hostpkg/stamp/ 2>/dev/null || true
+        ls -la openwrt/staging_dir/target-*/host/bin/rustc 2>/dev/null || echo "no rustc in staging_dir/target-*/host/bin"
+        ls openwrt/staging_dir/target-*/host/lib/rustlib/manifest-* 2>/dev/null || echo "no rustlib manifest"
         if [ "${RUST_CACHE_HIT}" = "true" ]; then
           echo "Cache already present, nothing to seed."
           exit 0

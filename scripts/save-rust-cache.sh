@@ -14,8 +14,20 @@ if [ "${SEED_ONLY:-false}" = "true" ]; then
 else
   fail_incomplete() { echo "$1"; exit 0; }
 fi
-HOST_DIR="$PWD/openwrt/staging_dir/host"
-if [ ! -f openwrt/staging_dir/hostpkg/stamp/.rust_installed ] && [ ! -f "$HOST_DIR/stamp/.rust_installed" ]; then
+# rust Host/Install uses --prefix=$(STAGING_DIR)/host, and in this SDK
+# STAGING_DIR is staging_dir/target-<arch>_<libc>, NOT staging_dir/host
+# (proven 2026-12-10: rustc 1.94.1 installed fine to
+# staging_dir/target-x86_64_musl/host while every check looked at
+# staging_dir/host). Derive the real dir; one target per matrix job,
+# so the glob matches exactly one directory.
+HOST_DIR=""
+for d in "$PWD"/openwrt/staging_dir/target-*/host; do
+  [ -d "$d" ] && HOST_DIR="$d" && break
+done
+if [ -z "$HOST_DIR" ]; then
+  fail_incomplete "rust/host install dir not found under openwrt/staging_dir/target-*/host"
+fi
+if [ ! -f openwrt/staging_dir/hostpkg/stamp/.rust_installed ]; then
   fail_incomplete "rust/host not installed yet, nothing to save (${RUST_CACHE_KEY})"
 fi
 if [ ! -x "$HOST_DIR/bin/rustc" ] || ! ls "$HOST_DIR"/lib/rustlib/manifest-* >/dev/null 2>&1; then
@@ -39,7 +51,7 @@ rm -f /tmp/rust_files.list
   # Literal stamp paths must be existence-filtered: nullglob only drops
   # unmatched globs, and tar dies on a missing literal path.
   stamps=()
-  for s in build_dir/host/rustc-*/.prepared* build_dir/host/rustc-*/.configured build_dir/host/rustc-*/.built staging_dir/hostpkg/stamp/.rust_installed staging_dir/host/stamp/.rust_installed; do
+  for s in build_dir/target-*/host/rustc-*/.prepared* build_dir/target-*/host/rustc-*/.configured build_dir/target-*/host/rustc-*/.built staging_dir/hostpkg/stamp/.rust_installed; do
     [ -e "$s" ] && stamps+=( "$s" )
   done
   if [ ${#stamps[@]} -gt 0 ]; then
