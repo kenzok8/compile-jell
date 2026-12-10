@@ -395,7 +395,9 @@ jobs:
     # jell package with PKG_BUILD_DEPENDS:=rust/host and no other deps.
     - name: Pre-build rust/host via dns2socks-rust (cache miss)
       if: env.R2_CACHE_ENABLED == 'true' && steps.rust_cache.outputs.key != '' && steps.rust_cache.outputs.hit != 'true'
-      continue-on-error: true
+      continue-on-error: ${{ !inputs.seed_only }}
+      env:
+        SEED_ONLY: ${{ inputs.seed_only }}
       run: |
         cd openwrt
         ipk=dns2socks-rust
@@ -410,14 +412,32 @@ jobs:
         mv -f feeds/packages.b feeds/packages
         mv feeds/packages/lang.b feeds/packages/lang
         export GIT_CEILING_DIRECTORIES="$PWD"
-        make package/$ipk/compile -j$(($(nproc)+1))
+        # Seed mode runs verbose so the 2-hour host-compile window leaves
+        # a readable log (the 2026-12-09 seed run was silent for 2h).
+        if [ "${SEED_ONLY}" = "true" ]; then VERBOSE="V=s"; else VERBOSE=""; fi
+        make package/$ipk/compile $VERBOSE -j$(($(nproc)+1))
+
+    - name: Diagnose rust/host install (seed mode)
+      if: ${{ always() && inputs.seed_only }}
+      run: |
+        echo "=== build/dist (what Host/Install would unpack) ==="
+        ls -lh openwrt/build_dir/host/rustc-*/build/dist/ 2>/dev/null || echo "no build/dist"
+        echo "=== staging_dir/host/bin ==="
+        ls -lh openwrt/staging_dir/host/bin/ 2>/dev/null | head -30 || echo "no staging_dir/host/bin"
+        echo "=== rustc host build stamps ==="
+        ls -la openwrt/build_dir/host/rustc-*/.prepared* openwrt/build_dir/host/rustc-*/.configured openwrt/build_dir/host/rustc-*/.built 2>/dev/null || echo "no host build stamps"
+        echo "=== install stamps ==="
+        ls -la openwrt/staging_dir/hostpkg/stamp/.rust_installed openwrt/staging_dir/host/stamp/.rust_installed 2>/dev/null || echo "no install stamp"
+        echo "=== sizes ==="
+        du -sh openwrt/staging_dir/host openwrt/build_dir/host/rustc-*/build 2>/dev/null || true
 
     - name: Save rust/host cache to R2 (early)
       if: env.R2_CACHE_ENABLED == 'true' && steps.rust_cache.outputs.key != '' && steps.rust_cache.outputs.hit != 'true'
-      continue-on-error: true
+      continue-on-error: ${{ !inputs.seed_only }}
       env:
         RUST_CACHE_KEY: ${{ steps.rust_cache.outputs.key }}
         TARGET: ${{ matrix.target }}
+        SEED_ONLY: ${{ inputs.seed_only }}
       run: bash scripts/save-rust-cache.sh
 
     - name: Verify rust/host cache seeded (seed mode)
@@ -436,11 +456,15 @@ jobs:
         fi
         echo "=== R2 toolchain-cache/${RUST_CACHE_KEY}/ ==="
         rclone lsf "r2:${R2_BUCKET}/toolchain-cache/${RUST_CACHE_KEY}/" --format "sp" || true
+        # NOTE: `rclone lsf` on a missing object exits 0 with empty
+        # output (2026-12-09 false green), so require non-empty output.
         for f in rust-host.tar.zst rust-stamps.tar; do
-          if ! rclone lsf "r2:${R2_BUCKET}/toolchain-cache/${RUST_CACHE_KEY}/${f}" >/dev/null 2>&1; then
+          out="$(rclone lsf "r2:${R2_BUCKET}/toolchain-cache/${RUST_CACHE_KEY}/${f}" 2>/dev/null || true)"
+          if [ -z "$out" ]; then
             echo "MISSING in R2: ${f}"
             exit 1
           fi
+          echo "present in R2: ${f} (${out})"
         done
         echo "Cache seeded and verified in R2."
 

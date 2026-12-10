@@ -6,14 +6,20 @@
 # Required env: RUST_CACHE_KEY, R2_BUCKET, SDK_VER, TARGET.
 # Run from the workspace root (openwrt/ is a subdirectory).
 set -euo pipefail
+# In seed mode an incomplete install is a hard failure: the whole point
+# of the seed run is to produce a cache, so silently saving nothing
+# must fail the job instead of letting Verify print a false green.
+if [ "${SEED_ONLY:-false}" = "true" ]; then
+  fail_incomplete() { echo "$1"; exit 1; }
+else
+  fail_incomplete() { echo "$1"; exit 0; }
+fi
 HOST_DIR="$PWD/openwrt/staging_dir/host"
 if [ ! -f openwrt/staging_dir/hostpkg/stamp/.rust_installed ] && [ ! -f "$HOST_DIR/stamp/.rust_installed" ]; then
-  echo "rust/host not installed yet, nothing to save (${RUST_CACHE_KEY})"
-  exit 0
+  fail_incomplete "rust/host not installed yet, nothing to save (${RUST_CACHE_KEY})"
 fi
 if [ ! -x "$HOST_DIR/bin/rustc" ] || ! ls "$HOST_DIR"/lib/rustlib/manifest-* >/dev/null 2>&1; then
-  echo "rust/host install incomplete (no rustc/manifest), nothing to save (${RUST_CACHE_KEY})"
-  exit 0
+  fail_incomplete "rust/host install incomplete (no rustc/manifest), nothing to save (${RUST_CACHE_KEY})"
 fi
 mkdir -p _rust_host_cache
 grep -h '^file:' "$HOST_DIR"/lib/rustlib/manifest-* \
