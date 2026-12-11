@@ -598,9 +598,46 @@ jobs:
             done
           fi
 
-          for ipk in "${other_pkgs[@]}"; do
-            comp
-          done
+          # Batch-compile non-LuCI packages in one make invocation, like
+          # the luci batch above: the serial comp() loop took 5h43m for
+          # 96 packages in one shard (x86_64 25.12 #3, 2026-12-10) while
+          # luci batches finished in 50-67 min. Feed restore/surgery is
+          # done once for the whole batch instead of per package.
+          # -k keeps going past a flaky package so one -j failure does
+          # not kill the batch; on nonzero exit fall back to per-package
+          # comp() (already-built packages are stamp-skipped, so the
+          # fallback is fast) to preserve error_$ipk.log.
+          if [ ${#other_pkgs[@]} -gt 0 ]; then
+            mv -f feeds/packages.b feeds/packages
+            mv feeds/packages/lang.b feeds/packages/lang
+            need_node=false
+            for ipk in "${other_pkgs[@]}"; do
+              cp -rf "jell.b/$ipk" package/feeds/jell/
+              if [ -n "$(grep "PKG_BUILD_DEPENDS" "package/feeds/jell/$ipk/Makefile" 2>/dev/null)" ]; then
+                need_node=true
+              fi
+            done
+            if [ "$need_node" = "false" ]; then
+              mv feeds/packages/lang/node feeds/packages/lang/node.b
+            fi
+            targets=()
+            for ipk in "${other_pkgs[@]}"; do
+              targets+=( "package/$ipk/compile" )
+            done
+            echo "batch compile ${#other_pkgs[@]} non-luci packages"
+            if ! (export GIT_CEILING_DIRECTORIES="$PWD"; make -k "${targets[@]}" -j$(($(nproc)+1))); then
+              echo "non-luci batch failed, falling back to per-package retry..."
+              for ipk in "${other_pkgs[@]}"; do
+                comp
+              done
+            fi
+            mv -f feeds/packages/lang.b/node.b feeds/packages/lang.b/node 2>/dev/null || true
+            mv -f feeds/packages/lang feeds/packages/lang.b 2>/dev/null || true
+            mv -f feeds/packages feeds/packages.b
+            for ipk in "${other_pkgs[@]}"; do
+              rm -rf "package/feeds/jell/$ipk"
+            done
+          fi
         echo "status=success" >> $GITHUB_ENV
 
     - name: Save rust/host cache to R2
