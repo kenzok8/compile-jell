@@ -70,13 +70,16 @@ jobs:
       matrix:
         target: ["${{ github.event.client_payload.target || inputs.target }}"]
         sdk: ["24.10", "25.12"]
-        # 6 shards by package type (2026-12-10): luci-* on shards 1-2
-        # (hash%2), everything else on shards 3-6 (hash%4) — see
-        # in_this_shard() in the Compile step. One run carries all 6
+        # 10 shards by package type: luci-* on shards 1-2 (hash%2),
+        # everything else on shards 3-10 (hash%8) — see
+        # in_this_shard() in the Compile step. One run carries all 10
         # shards so Publish merges them into a single complete index;
         # splitting across dispatches would let each publish overwrite
         # the feed index with only its own packages.
-        shard: [1, 2, 3, 4, 5, 6]
+        # (2026-12-11: non-luci went 4 -> 8 shards; at 4 shards each
+        # held ~96 packages and serial compile took 275-349 min,
+        # against the 350-min job cap. ~49 packages/shard now.)
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
         
     steps:
     - name: Checkout
@@ -486,13 +489,13 @@ jobs:
           fpkg="$(echo "${{github.event.action}}" | sed -e 's/\(aarch64_generic\|x86_64\|i386_pentium4\|arm_arm1176jzf-s_vfp\|aarch64_cortex-a72\|arm_cortex-a7\|arm_cortex-a7_neon-vfpv4\|arm_cortex-a9\|arm_cortex-a15_neon-vfpv4\|arm_cortex-a5_vfpv4\|mipsel_24kc\|mips_24kc\|aarch64_cortex-a53\|arm_xscale\|arm_cortex-a9_vfpv3-d16\| [0-9][0-9.]*\| ssh\| noser\| cw\)//g' | sed -e 's/ //g')"
           during="$(echo "${{github.event.action}}" | grep -o -E ' [0-9][0-9.]*' | sed -e 's/ //')"
           # Shard assignment: luci-* packages on shards 1-2 (hash%2),
-          # everything else on shards 3-6 (hash%4), so the same package
+          # everything else on shards 3-10 (hash%8), so the same package
           # always lands on the same shard across runs and each shard
           # holds one package type. SHARD_COUNT must match the matrix
           # shard list (it was hardcoded 1: a matrix-only change left
           # shard 2+ empty).
           SHARD="${{ matrix.shard }}"
-          SHARD_COUNT=6
+          SHARD_COUNT=10
           function in_this_shard(){
             local pkg="$1"
             local h
@@ -500,7 +503,7 @@ jobs:
             if [[ "$pkg" == luci-* ]]; then
               [ $(( h % 2 + 1 )) -eq "$SHARD" ]
             else
-              [ $(( h % 4 + 3 )) -eq "$SHARD" ]
+              [ $(( h % 8 + 3 )) -eq "$SHARD" ]
             fi
           }
           function comp(){
@@ -598,46 +601,18 @@ jobs:
             done
           fi
 
-          # Batch-compile non-LuCI packages in one make invocation, like
-          # the luci batch above: the serial comp() loop took 5h43m for
-          # 96 packages in one shard (x86_64 25.12 #3, 2026-12-10) while
-          # luci batches finished in 50-67 min. Feed restore/surgery is
-          # done once for the whole batch instead of per package.
-          # -k keeps going past a flaky package so one -j failure does
-          # not kill the batch; on nonzero exit fall back to per-package
-          # comp() (already-built packages are stamp-skipped, so the
-          # fallback is fast) to preserve error_$ipk.log.
-          if [ ${#other_pkgs[@]} -gt 0 ]; then
-            mv -f feeds/packages.b feeds/packages
-            mv feeds/packages/lang.b feeds/packages/lang
-            need_node=false
-            for ipk in "${other_pkgs[@]}"; do
-              cp -rf "jell.b/$ipk" package/feeds/jell/
-              if [ -n "$(grep "PKG_BUILD_DEPENDS" "package/feeds/jell/$ipk/Makefile" 2>/dev/null)" ]; then
-                need_node=true
-              fi
-            done
-            if [ "$need_node" = "false" ]; then
-              mv feeds/packages/lang/node feeds/packages/lang/node.b
-            fi
-            targets=()
-            for ipk in "${other_pkgs[@]}"; do
-              targets+=( "package/$ipk/compile" )
-            done
-            echo "batch compile ${#other_pkgs[@]} non-luci packages"
-            if ! (export GIT_CEILING_DIRECTORIES="$PWD"; make -k "${targets[@]}" -j$(($(nproc)+1))); then
-              echo "non-luci batch failed, falling back to per-package retry..."
-              for ipk in "${other_pkgs[@]}"; do
-                comp
-              done
-            fi
-            mv -f feeds/packages/lang.b/node.b feeds/packages/lang.b/node 2>/dev/null || true
-            mv -f feeds/packages/lang feeds/packages/lang.b 2>/dev/null || true
-            mv -f feeds/packages feeds/packages.b
-            for ipk in "${other_pkgs[@]}"; do
-              rm -rf "package/feeds/jell/$ipk"
-            done
-          fi
+          # Non-LuCI packages compile serially via comp() (each already
+          # builds with -j(nproc+1)). A one-make batch for all of them
+          # was tried 2026-12-11 (36a974d) and reverted: 98 packages
+          # took 242 min with 13 failures — no faster than serial,
+          # because non-luci compile is CPU-bound on 4 vCPUs and the
+          # batch only saves make startup overhead (and its fallback
+          # called comp() with feeds still restored, which killed the
+          # step). The fix for the 350-min cap is more, smaller shards
+          # (see in_this_shard above).
+          for ipk in "${other_pkgs[@]}"; do
+            comp
+          done
         echo "status=success" >> $GITHUB_ENV
 
     - name: Save rust/host cache to R2
