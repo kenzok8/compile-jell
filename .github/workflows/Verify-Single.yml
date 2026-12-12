@@ -1,0 +1,921 @@
+# Verify-Single: compile ONE package and run the full Publish
+# merge/index chain in dry-run (no R2/release upload), to validate
+# workflow changes in ~10-20 min instead of a full multi-arch round.
+# Generated from Auto-Package.yml steps; keep the shared steps in
+# sync when Auto-Package changes (2026-12-12, after a day of
+# full-round trial-and-error).
+name: Verify-Single
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: 'Target arch'
+        required: false
+        default: 'x86_64'
+      sdk:
+        description: 'SDK version'
+        type: choice
+        options: ['25.12', '24.10']
+        required: false
+        default: '25.12'
+      package:
+        description: 'Single jell package to compile'
+        required: false
+        default: 'tcping'
+      seed_only:
+        description: 'unused, kept for shared-step compatibility'
+        type: boolean
+        required: false
+        default: false
+
+concurrency:
+  group: verify-single
+  cancel-in-progress: true
+
+env:
+  PPPOE_USERNAME: ${{ secrets.PPPOE_USERNAME }}
+  PPPOE_PASSWD: ${{ secrets.PPPOE_PASSWD }}
+  SCKEY: ${{ secrets.SCKEY }}
+  REMOTE_HOST: ${{ secrets.REMOTE_HOST }}
+  REMOTE_SSH_HOST: ${{ secrets.REMOTE_SSH_HOST }}
+  REMOTE_PORT: ${{ secrets.REMOTE_PORT }}
+  REMOTE_USER: ${{ secrets.REMOTE_USER }}
+  SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+  PASSWORD: ${{ secrets.PASSWORD }}
+  TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+  TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+  R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+  R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+  R2_BUCKET: ${{ secrets.R2_BUCKET }}
+  R2_PUBLIC_BASE_URL: ${{ secrets.R2_PUBLIC_BASE_URL }}
+  R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+  TZ: Asia/Shanghai
+
+jobs:
+  build:
+    if: github.event.repository.owner.id == github.event.sender.id || ! github.event.sender.id  
+    runs-on: ubuntu-26.04
+    
+    name: "Build ${{matrix.target}} ${{matrix.sdk}} #${{matrix.shard}}"
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ["${{ inputs.target }}"]
+        sdk: ["${{ inputs.sdk }}"]
+        # Adaptive shard count from the prepare job: luci-* on shards
+        # 1..luci_shards, everything else on the following
+        # nonluci_shards shards — see in_this_shard() in the Compile
+        # step. One run carries all shards so Publish merges them
+        # into a single complete index; splitting across dispatches
+        # would let each publish overwrite the feed index with only
+        # its own packages.
+        # (2026-12-11: non-luci went 4 -> 8 shards; at 4 shards each
+        # held ~96 packages and serial compile took 275-349 min,
+        # against the 350-min job cap. ~49 packages/shard now.
+        # 2026-12-12: luci went 2 -> 4 shards; 25.12 luci shards took
+        # 323/348 min at 2 shards, against the same cap, while 24.10
+        # luci took 46/51 min. Fixed 12 shards/SDK made 24 jobs per
+        # target even on quiet rounds, so the count is now adaptive:
+        # full selection still gets 4+8, small rounds get 1+1.)
+        shard: [1]
+        
+    steps:
+    - name: Checkout
+      uses: actions/checkout@main
+      with:
+        fetch-depth: 0
+
+    - name: Load Settings.ini
+      run: |
+        source "${GITHUB_WORKSPACE}/devices/common/settings.ini"
+        echo "REPO_URL=${REPO_URL}" >> $GITHUB_ENV
+        echo "REPO_BRANCH=${REPO_BRANCH}" >> $GITHUB_ENV
+        echo "CONFIG_FILE=${CONFIG_FILE}" >> $GITHUB_ENV
+        echo "DIY_SH=${DIY_SH}" >> $GITHUB_ENV
+        echo "FREE_UP_DISK=${FREE_UP_DISK}" >> $GITHUB_ENV
+        echo "SSH_ACTIONS=${SSH_ACTIONS}" >> $GITHUB_ENV
+        echo "UPLOAD_BIN_DIR_FOR_ARTIFACT=${UPLOAD_BIN_DIR_FOR_ARTIFACT}" >> $GITHUB_ENV
+        echo "UPLOAD_FIRMWARE_FOR_ARTIFACT=${UPLOAD_FIRMWARE_FOR_ARTIFACT}" >> $GITHUB_ENV
+        echo "UPLOAD_FIRMWARE_FOR_RELEASE=${UPLOAD_FIRMWARE_FOR_RELEASE}" >> $GITHUB_ENV
+        echo "UPLOAD_FIRMWARE_TO_COWTRANSFER=${UPLOAD_FIRMWARE_TO_COWTRANSFER}" >> $GITHUB_ENV
+        echo "UPLOAD_FIRMWARE_TO_WETRANSFER=${UPLOAD_FIRMWARE_TO_WETRANSFER}" >> $GITHUB_ENV
+        if [[ "${{matrix.target}}" == arm_* ]]; then
+        echo "REPO_TOKEN=${{ secrets.TOKEN_KENZO7 }}" >> $GITHUB_ENV
+        else
+        echo "REPO_TOKEN=${{ secrets.TOKEN_KENZO8 }}" >> $GITHUB_ENV
+        fi
+
+    - name: Aggressive disk cleanup + diagnostics
+      run: |
+        echo "=== Disk before cleanup ==="
+        df -hT
+        sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/.ghcup /opt/hostedtoolcache/CodeQL || true
+        sudo swapoff -a && sudo rm -f /mnt/swapfile || true
+        sudo docker system prune -af --volumes || true
+        sudo apt-get -qq clean || true
+        echo "=== Disk after cleanup ==="
+        df -hT
+
+    - name: Initialization environment
+      env:
+        DEBIAN_FRONTEND: noninteractive
+      run: |
+        # Runner image's Microsoft apt source intermittently 403s and
+        # kills apt-get update (exit 100, run 48943517811); the build
+        # needs nothing from it, so drop it before updating.
+        sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/*microsoft*.sources
+        sudo -E apt-get -qq update
+        sudo -E apt-get -qq install build-essential libncurses-dev zlib1g-dev gawk git \
+        gettext libssl-dev xsltproc rsync wget unzip rclone zstd \
+        llvm python3-pyelftools libpython3-dev aria2 jq qemu-utils rename \
+        libelf-dev libgmp3-dev libmpc-dev libfuse-dev bc autopoint cups-ppdc
+        sudo -E apt-get -qq autoremove --purge
+        sudo -E apt-get -qq clean
+        if [ -n "${{ env.R2_ACCESS_KEY_ID }}" ] && [ -n "${{ env.R2_SECRET_ACCESS_KEY }}" ] && [ -n "${{ env.R2_BUCKET }}" ] && [ -n "${R2_ENDPOINT:-}" ]; then
+          mkdir -p ~/.config/rclone
+          cat > ~/.config/rclone/rclone.conf <<EOF
+        [r2]
+        type = s3
+        provider = Cloudflare
+        access_key_id = ${{ env.R2_ACCESS_KEY_ID }}
+        secret_access_key = ${{ env.R2_SECRET_ACCESS_KEY }}
+        endpoint = ${R2_ENDPOINT}
+        acl = private
+        no_check_bucket = true
+        EOF
+          echo "R2_CACHE_ENABLED=true" >> $GITHUB_ENV
+        fi
+
+    - name: Get current date
+      id: date
+      run: |
+        echo "date=$(date +'%Y.%m.%d-%H/%M')" >> $GITHUB_ENV
+        echo "date2=$(date +'%Y.%m.%d')" >> $GITHUB_ENV
+        echo "date3=$(date +'%m.%d')" >> $GITHUB_ENV
+
+    - name: Clone source code
+      run: |
+        set -v
+        SDK_VER="${{ matrix.sdk }}"
+        echo "SDK_VER=$SDK_VER" >> $GITHUB_ENV
+        if [ "$SDK_VER" = "24.10" ]; then
+          GCC="13.3.0"
+          REPO_BRANCH="24.10-SNAPSHOT"
+          FEEDS_BRANCH="openwrt-24.10"
+        else
+          GCC="14.3.0"
+          REPO_BRANCH="25.12.0"
+          FEEDS_BRANCH="openwrt-25.12"
+        fi
+        echo "GCC=$GCC" >> $GITHUB_ENV
+        echo "REPO_BRANCH=$REPO_BRANCH" >> $GITHUB_ENV
+        echo "FEEDS_BRANCH=$FEEDS_BRANCH" >> $GITHUB_ENV
+        dl_sdk() {
+          local url="$1"
+          local r2_sdk="r2:${{ env.R2_BUCKET }}/sdk-cache/${SDK_VER}/${{ matrix.target }}/sdk.tar.zst"
+          if [ "${R2_CACHE_ENABLED:-}" = "true" ]; then
+            local use_cache="true"
+            if [ "$SDK_VER" = "24.10" ]; then
+              local mtime m_epoch now_epoch
+              mtime="$(rclone lsf "$r2_sdk" --use-server-modtime --format t 2>/dev/null | head -n 1 || true)"
+              if [ -n "$mtime" ]; then
+                m_epoch="$(date -d "$mtime" +%s 2>/dev/null || echo 0)"
+                now_epoch="$(date +%s)"
+                [ $((now_epoch - m_epoch)) -lt 604800 ] || use_cache="false"
+              else
+                use_cache="false"
+              fi
+            fi
+            if [ "$use_cache" = "true" ] && rclone copyto "$r2_sdk" sdk.tar.zst 2>/dev/null; then
+              if zstd -tq sdk.tar.zst 2>/dev/null; then
+                echo "Restored sdk.tar.zst from R2 cache ($r2_sdk)"
+                return 0
+              fi
+              echo "WARNING: cached sdk.tar.zst failed integrity check, re-downloading upstream"
+              rm -f sdk.tar.zst
+            fi
+          fi
+          aria2c -x 8 -s 8 -k 1M --continue=true --allow-overwrite=true --auto-file-renaming=false \
+            --max-tries=5 --retry-wait=10 --connect-timeout=30 --timeout=60 --summary-interval=30 \
+            -o sdk.tar.zst "$url" \
+          || curl --http1.1 -C - --retry 8 --retry-delay 10 --retry-all-errors \
+            --connect-timeout 30 --speed-time 60 --speed-limit 10240 -fL -o sdk.tar.zst "$url"
+          zstd -tq sdk.tar.zst
+          if [ "${R2_CACHE_ENABLED:-}" = "true" ]; then
+            rclone copyto sdk.tar.zst "$r2_sdk" --checksum || echo "WARNING: failed to populate R2 sdk cache"
+          fi
+        }
+        if [ ${{matrix.target}} == "mipsel_24kc" ]; then
+            dl_sdk "https://downloads.openwrt.org/releases/$REPO_BRANCH/targets/ramips/mt7621/openwrt-sdk-$REPO_BRANCH-ramips-mt7621_gcc-${GCC}_musl.Linux-x86_64.tar.zst"
+        elif [ ${{matrix.target}} == "mips_24kc" ]; then
+            dl_sdk "https://downloads.openwrt.org/releases/$REPO_BRANCH/targets/ath79/nand/openwrt-sdk-$REPO_BRANCH-ath79-nand_gcc-${GCC}_musl.Linux-x86_64.tar.zst"
+        elif [[ ${{matrix.target}} == "x86_64" ]]; then
+            dl_sdk "https://downloads.openwrt.org/releases/$REPO_BRANCH/targets/x86/64/openwrt-sdk-$REPO_BRANCH-x86-64_gcc-${GCC}_musl.Linux-x86_64.tar.zst"
+        elif [[ ${{matrix.target}} == "i386_pentium4" ]]; then
+            dl_sdk "https://downloads.openwrt.org/releases/$REPO_BRANCH/targets/x86/generic/openwrt-sdk-$REPO_BRANCH-x86-generic_gcc-${GCC}_musl.Linux-x86_64.tar.zst"
+        elif [[ ${{matrix.target}} == "aarch64_generic" ]]; then
+            dl_sdk "https://downloads.openwrt.org/releases/$REPO_BRANCH/targets/rockchip/armv8/openwrt-sdk-$REPO_BRANCH-rockchip-armv8_gcc-${GCC}_musl.Linux-x86_64.tar.zst"
+        elif [[ ${{matrix.target}} == "arm_arm1176jzf-s_vfp" ]]; then
+            dl_sdk "https://downloads.openwrt.org/releases/$REPO_BRANCH/targets/bcm27xx/bcm2708/openwrt-sdk-$REPO_BRANCH-bcm27xx-bcm2708_gcc-${GCC}_musl_eabi.Linux-x86_64.tar.zst"
+        elif [[ ${{matrix.target}} == "arm_cortex-a15_neon-vfpv4" ]]; then
+            dl_sdk "https://downloads.openwrt.org/releases/$REPO_BRANCH/targets/ipq806x/generic/openwrt-sdk-$REPO_BRANCH-ipq806x-generic_gcc-${GCC}_musl_eabi.Linux-x86_64.tar.zst"
+        elif [[ ${{matrix.target}} == "arm_cortex-a5_vfpv4" ]]; then
+            dl_sdk "https://downloads.openwrt.org/releases/$REPO_BRANCH/targets/at91/sama5/openwrt-sdk-$REPO_BRANCH-at91-sama5_gcc-${GCC}_musl_eabi.Linux-x86_64.tar.zst"
+        elif [[ ${{matrix.target}} == "aarch64_cortex-a72" ]]; then
+            dl_sdk "https://downloads.openwrt.org/releases/$REPO_BRANCH/targets/bcm27xx/bcm2711/openwrt-sdk-$REPO_BRANCH-bcm27xx-bcm2711_gcc-${GCC}_musl.Linux-x86_64.tar.zst"
+        elif [[ ${{matrix.target}} == "aarch64_cortex-a53" ]]; then
+            dl_sdk "https://downloads.openwrt.org/releases/$REPO_BRANCH/targets/mediatek/mt7622/openwrt-sdk-$REPO_BRANCH-mediatek-mt7622_gcc-${GCC}_musl.Linux-x86_64.tar.zst"
+        elif [[ ${{matrix.target}} == "arm_cortex-a7_neon-vfpv4" ]]; then
+            dl_sdk "https://downloads.openwrt.org/releases/$REPO_BRANCH/targets/ipq40xx/generic/openwrt-sdk-$REPO_BRANCH-ipq40xx-generic_gcc-${GCC}_musl_eabi.Linux-x86_64.tar.zst"
+        elif [[ ${{matrix.target}} == "arm_cortex-a7" ]]; then
+            dl_sdk "https://downloads.openwrt.org/releases/$REPO_BRANCH/targets/mediatek/mt7629/openwrt-sdk-$REPO_BRANCH-mediatek-mt7629_gcc-${GCC}_musl_eabi.Linux-x86_64.tar.zst"
+        elif [[ ${{matrix.target}} == "arm_cortex-a9" ]]; then
+            dl_sdk "https://downloads.openwrt.org/releases/$REPO_BRANCH/targets/bcm53xx/generic/openwrt-sdk-$REPO_BRANCH-bcm53xx-generic_gcc-${GCC}_musl_eabi.Linux-x86_64.tar.zst"
+        elif [[ ${{matrix.target}} == "arm_cortex-a9_vfpv3-d16" ]]; then
+            dl_sdk "https://downloads.openwrt.org/releases/$REPO_BRANCH/targets/mvebu/cortexa9/openwrt-sdk-$REPO_BRANCH-mvebu-cortexa9_gcc-${GCC}_musl_eabi.Linux-x86_64.tar.zst"
+        elif [[ ${{matrix.target}} == "aarch64_cortex-a76" ]]; then
+            dl_sdk "https://downloads.openwrt.org/releases/$REPO_BRANCH/targets/bcm27xx/bcm2712/openwrt-sdk-$REPO_BRANCH-bcm27xx-bcm2712_gcc-${GCC}_musl.Linux-x86_64.tar.zst"
+        fi
+
+    - name: Free up disk space
+      env:
+        DEBIAN_FRONTEND: noninteractive
+      run: |
+        sudo mkdir -p -m 777 openwrt /mnt/openwrt/staging_dir /mnt/openwrt/build_dir /mnt/openwrt/bin  /mnt/openwrt/dl
+        if [[ "$(echo "${{github.event.action}}" | grep "a-")" ]]; then
+          ln -sf /mnt/openwrt/staging_dir openwrt/staging_dir
+          ln -sf /mnt/openwrt/bin openwrt/bin
+          ln -sf /mnt/openwrt/dl openwrt/dl
+          ln -sf /mnt/openwrt/build_dir openwrt/build_dir
+        fi
+        df -hT
+    
+    - name: Load custom configuration
+      run: |
+        function git_clone_path() {
+          trap 'rm -rf "$tmpdir"' EXIT
+          branch="$1" rurl="$2" mv="$3"
+          [[ "$mv" != "mv" ]] && shift 2 || shift 3
+          rootdir="$PWD"
+          tmpdir="$(mktemp -d)" || exit 1
+          if [ ${#branch} -lt 10 ]; then
+          git clone -b "$branch" --depth 1 --filter=blob:none --sparse "$rurl" "$tmpdir"
+          cd "$tmpdir"
+          else
+          git clone --filter=blob:none --sparse "$rurl" "$tmpdir"
+          cd "$tmpdir"
+          git checkout $branch
+          fi
+          if [ "$?" != 0 ]; then
+            echo "error on $rurl"
+            exit 1
+          fi
+          git sparse-checkout init --cone
+          git sparse-checkout set $@
+          [[ "$mv" != "mv" ]] && cp -rn ./* $rootdir/ || mv -n $@/* $rootdir/$@/
+          cd $rootdir
+          }
+        export -f git_clone_path
+        tar -I zstd -xf sdk.tar.zst -C openwrt
+        rm -Rf sdk.tar.zst
+        cd openwrt
+        cp -rf ./openwrt-sdk*/. ./ 2>/dev/null || true
+        cp -rf ./openwrt-sdk*/build_dir/. ./build_dir/ || true
+        cp -rf ./openwrt-sdk*/staging_dir/. ./staging_dir/ || true
+        cp -rf ../devices ./
+        cp -rf devices/common/. ./
+        cp -rf devices/${{matrix.target}}/. ./
+        chmod -R +x devices/* || true
+        sed -i -E "s#(https://github.com/openwrt/(openwrt|packages|luci)\\.git;).*#\\1${FEEDS_BRANCH}#" feeds.conf
+        sed -i '/	refresh_config();/d' scripts/feeds
+        ./scripts/feeds update -a
+        find "devices/common/patches" -type f -name '*.b.patch' -print0 | sort -z | xargs -I % -t -0 -n 1 sh -c "cat '%'  | patch -d './' -p1 -E --forward --no-backup-if-mismatch"
+        /bin/bash "devices/common/custom.sh"
+        if [ -f "devices/${{matrix.target}}/custom.sh" ]; then
+          /bin/bash "devices/${{matrix.target}}/custom.sh"
+        fi
+        find "devices/common/patches" -type f -name '*.patch' ! -name '*.b.patch' -print0 | sort -z | xargs -I % -t -0 -n 1 sh -c "cat '%'  | patch -d './' -p1 -E --forward --no-backup-if-mismatch"
+        if [ -n "$(ls -A "devices/${{matrix.target}}/patches" 2>/dev/null)" ]; then
+          find "devices/${{matrix.target}}/patches" -type f -name '*.patch' -print0 | sort -z | xargs -I % -t -0 -n 1 sh -c "cat '%'  | patch -d './' -p1 -E --forward --no-backup-if-mismatch"
+        fi
+        cp -Rf ./diy/* ./ || true
+        if [ -f "devices/${{matrix.target}}/default-settings" ]; then
+          echo >> package/*/*/my-default-settings/files/etc/uci-defaults/99-default-settings
+          cat devices/${{matrix.target}}/default-settings >> package/*/*/my-default-settings/files/etc/uci-defaults/99-default-settings
+        fi
+        if [ -f "devices/${{matrix.target}}/.config" ]; then
+          echo >> .config
+          cat devices/${{matrix.target}}/.config >> .config
+        fi
+        sed -i '/^CONFIG_USE_APK=/d' .config
+        if [ "$SDK_VER" = "25.12" ]; then
+          echo 'CONFIG_USE_APK=y' >> .config
+        else
+          echo 'CONFIG_USE_APK=n' >> .config
+        fi
+        # Wait for small-package to finish syncing: poll its latest run once a
+        # minute (was every 5s — 12 calls/min per job, which burned the shared
+        # 5000/h API quota when several targets ran together). Give up after
+        # 2h instead of waiting forever.
+        wait_deadline=$((SECONDS + 7200))
+        status=$(curl -H "Authorization: token ${{ env.REPO_TOKEN }}" -s "https://api.github.com/repos/kenzok8/small-package/actions/runs" | jq -r '.workflow_runs[0].status')
+        while [ "$status" == "in_progress" ]; do
+          [ "$SECONDS" -lt "$wait_deadline" ] || { echo "timed out waiting for small-package after 2h (status: $status)" >&2; exit 1; }
+          sleep 60
+          status=$(curl -H "Authorization: token ${{ env.REPO_TOKEN }}" -s "https://api.github.com/repos/kenzok8/small-package/actions/runs" | jq -r '.workflow_runs[0].status')
+        done
+        make defconfig
+
+    - name: Restore rust/host cache from R2
+      id: rust_cache
+      run: |
+        set -euo pipefail
+        if [ ! -d openwrt/feeds/packages/lang/rust ]; then
+          echo "key=" >> "$GITHUB_OUTPUT"
+          echo "hit=false" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        rhash=$(find openwrt/feeds/packages/lang/rust -type f | sort | xargs sha256sum | sha256sum | awk '{print $1}')
+        key="rust-host-v1-${{ matrix.sdk }}-${{ matrix.target }}-${rhash:0:16}"
+        echo "key=${key}" >> "$GITHUB_OUTPUT"
+        hit="false"
+        if [ "${R2_CACHE_ENABLED:-}" = "true" ]; then
+          r2_dir="r2:${{ env.R2_BUCKET }}/toolchain-cache/${key}"
+          # rust installs to staging_dir/target-<arch>_<libc>/host, not
+          # staging_dir/host (see save-rust-cache.sh). The glob matches
+          # nothing before the first build, so fall back to the
+          # matrix target name for the mkdir/tar target.
+          rust_host_dir=""
+          for d in openwrt/staging_dir/target-*/host; do [ -d "$d" ] && rust_host_dir="$d" && break; done
+          [ -n "$rust_host_dir" ] || rust_host_dir="openwrt/staging_dir/target-${{ matrix.target }}_musl/host"
+          mkdir -p _rust_host_cache "$rust_host_dir"
+          # rclone copyto exits 0 on a missing object (observed 2026-12-08:
+          # every Auto-Packages build died here on cache miss), so do not
+          # trust its exit code alone: --error-on-no-transfer plus a
+          # non-empty file check, and keep tar inside the condition so a
+          # corrupt archive also falls back to a full build instead of
+          # killing the job under set -e.
+          if rclone copyto --error-on-no-transfer "${r2_dir}/rust-host.tar.zst" _rust_host_cache/rust-host.tar.zst \
+             && rclone copyto --error-on-no-transfer "${r2_dir}/rust-stamps.tar" _rust_host_cache/rust-stamps.tar \
+             && [ -s _rust_host_cache/rust-host.tar.zst ] \
+             && [ -s _rust_host_cache/rust-stamps.tar ]; then
+            if tar -C "$rust_host_dir" --zstd -xf _rust_host_cache/rust-host.tar.zst \
+               && tar -C openwrt -xf _rust_host_cache/rust-stamps.tar \
+               && [ -x "$rust_host_dir/bin/rustc" ] && "$rust_host_dir/bin/rustc" --version; then
+              for d in openwrt/build_dir/target-*/host/rustc-*; do
+                [ -d "$d" ] || continue
+                touch "$d"/.prepared* 2>/dev/null || true
+                touch "$d/.configured" "$d/.built"
+              done
+              for st in openwrt/staging_dir/hostpkg/stamp/.rust_installed; do
+                [ -f "$st" ] && touch "$st"
+              done
+              hit="true"
+              echo "Restored rust/host from R2 cache (${key})"
+            else
+              echo "WARNING: cached rust/host restore failed, falling back to full build"
+              rm -rf openwrt/build_dir/target-*/host/rustc-* openwrt/staging_dir/hostpkg/stamp/.rust_installed
+            fi
+          else
+            echo "No R2 rust/host cache for ${key}"
+          fi
+          rm -rf _rust_host_cache
+        fi
+        echo "hit=${hit}" >> "$GITHUB_OUTPUT"
+
+    - name: SSH connection to Actions
+      uses: kenzok78/debugger-action@master
+      if: contains(github.event.action, 'ssh')
+
+    - name: Prepare
+      run: |
+        cd openwrt
+        mv -f package/feeds/jell jell.b
+        mv -f feeds/packages/lang feeds/packages/lang.b
+        mv -f feeds/packages feeds/packages.b
+        mkdir package/feeds/jell
+        cp -rf jell.b/{wxbase,lib*,rapidjson,nftables,jpcre2,toml11,gn,curl,quickjspp,qt*,libdouble*,libtorrent*,openssl,mbedtls,ppp,cups,nftables} package/feeds/jell/ || true
+
+    - name: Compile preflight disk check
+      run: |
+        echo "=== Pre-compile disk usage ==="
+        df -hT
+        du -h -d1 openwrt 2>/dev/null | sort -hr | head -30 || true
+
+    # On cache miss, build rust/host first via one small package that
+    # depends on it, then save the cache immediately. The full compile
+    # below can hit the 350-min job timeout before rust/host is even
+    # installed (observed 2026-12-09), so a save that only runs after
+    # Compile may never seed the cache. dns2socks-rust is the smallest
+    # jell package with PKG_BUILD_DEPENDS:=rust/host and no other deps.
+    - name: Pre-build rust/host via dns2socks-rust (cache miss)
+      if: env.R2_CACHE_ENABLED == 'true' && steps.rust_cache.outputs.key != '' && steps.rust_cache.outputs.hit != 'true'
+      continue-on-error: ${{ !inputs.seed_only }}
+      env:
+        SEED_ONLY: ${{ inputs.seed_only }}
+      run: |
+        cd openwrt
+        ipk=dns2socks-rust
+        restore_tree() {
+          mv -f feeds/packages/lang feeds/packages/lang.b 2>/dev/null || true
+          mv -f feeds/packages/lang.b/node.b feeds/packages/lang.b/node 2>/dev/null || true
+          mv -f feeds/packages feeds/packages.b 2>/dev/null || true
+          rm -rf package/feeds/jell/$ipk
+        }
+        trap restore_tree EXIT
+        cp -rf jell.b/$ipk package/feeds/jell/
+        mv -f feeds/packages.b feeds/packages
+        mv feeds/packages/lang.b feeds/packages/lang
+        export GIT_CEILING_DIRECTORIES="$PWD"
+        # Seed mode runs verbose so the 2-hour host-compile window leaves
+        # a readable log (the 2026-12-09 seed run was silent for 2h).
+        if [ "${SEED_ONLY}" = "true" ]; then VERBOSE="V=s"; else VERBOSE=""; fi
+        make package/$ipk/compile $VERBOSE -j$(($(nproc)+1))
+
+    - name: Diagnose rust/host install (seed mode)
+      if: ${{ always() && inputs.seed_only }}
+      run: |
+        echo "=== build/dist (what Host/Install would unpack) ==="
+        ls -lh openwrt/build_dir/target-*/host/rustc-*/build/dist/ 2>/dev/null || echo "no build/dist"
+        echo "=== staging_dir/target-*/host/bin ==="
+        ls -lh openwrt/staging_dir/target-*/host/bin/ 2>/dev/null | grep -E "rustc|cargo" || echo "no rustc/cargo in target host bin"
+        echo "=== rustc host build stamps ==="
+        ls -la openwrt/build_dir/target-*/host/rustc-*/.prepared* openwrt/build_dir/target-*/host/rustc-*/.configured openwrt/build_dir/target-*/host/rustc-*/.built 2>/dev/null || echo "no host build stamps"
+        echo "=== install stamps ==="
+        ls -la openwrt/staging_dir/hostpkg/stamp/.rust_installed 2>/dev/null || echo "no install stamp"
+        echo "=== sizes ==="
+        du -sh openwrt/staging_dir/target-*/host openwrt/build_dir/target-*/host/rustc-*/build 2>/dev/null || true
+
+    - name: Save rust/host cache to R2 (early)
+      if: env.R2_CACHE_ENABLED == 'true' && steps.rust_cache.outputs.key != '' && steps.rust_cache.outputs.hit != 'true'
+      continue-on-error: ${{ !inputs.seed_only }}
+      env:
+        RUST_CACHE_KEY: ${{ steps.rust_cache.outputs.key }}
+        TARGET: ${{ matrix.target }}
+        SEED_ONLY: ${{ inputs.seed_only }}
+      run: bash scripts/save-rust-cache.sh
+
+    - name: Verify rust/host cache seeded (seed mode)
+      if: ${{ inputs.seed_only }}
+      env:
+        RUST_CACHE_KEY: ${{ steps.rust_cache.outputs.key }}
+        RUST_CACHE_HIT: ${{ steps.rust_cache.outputs.hit }}
+      run: |
+        echo "key=${RUST_CACHE_KEY} hit=${RUST_CACHE_HIT}"
+        ls -la openwrt/staging_dir/target-*/host/stamp/ openwrt/staging_dir/hostpkg/stamp/ 2>/dev/null || true
+        ls -la openwrt/staging_dir/target-*/host/bin/rustc 2>/dev/null || echo "no rustc in staging_dir/target-*/host/bin"
+        ls openwrt/staging_dir/target-*/host/lib/rustlib/manifest-* 2>/dev/null || echo "no rustlib manifest"
+        if [ "${RUST_CACHE_HIT}" = "true" ]; then
+          echo "Cache already present, nothing to seed."
+          exit 0
+        fi
+        echo "=== R2 toolchain-cache/${RUST_CACHE_KEY}/ ==="
+        rclone lsf "r2:${R2_BUCKET}/toolchain-cache/${RUST_CACHE_KEY}/" --format "sp" || true
+        # NOTE: `rclone lsf` on a missing object exits 0 with empty
+        # output (2026-12-09 false green), so require non-empty output.
+        for f in rust-host.tar.zst rust-stamps.tar; do
+          out="$(rclone lsf "r2:${R2_BUCKET}/toolchain-cache/${RUST_CACHE_KEY}/${f}" 2>/dev/null || true)"
+          if [ -z "$out" ]; then
+            echo "MISSING in R2: ${f}"
+            exit 1
+          fi
+          echo "present in R2: ${f} (${out})"
+        done
+        echo "Cache seeded and verified in R2."
+
+    - name: Compile the firmware
+      if: ${{ !inputs.seed_only }}
+      run: |
+        cd openwrt
+          echo -e "$(($(nproc)+1)) thread compile"
+          fpkg="$(echo "${{github.event.action}}" | sed -e 's/\(aarch64_generic\|x86_64\|i386_pentium4\|arm_arm1176jzf-s_vfp\|aarch64_cortex-a72\|aarch64_cortex-a76\|arm_cortex-a7\|arm_cortex-a7_neon-vfpv4\|arm_cortex-a9\|arm_cortex-a15_neon-vfpv4\|arm_cortex-a5_vfpv4\|mipsel_24kc\|mips_24kc\|aarch64_cortex-a53\|arm_xscale\|arm_cortex-a9_vfpv3-d16\| [0-9][0-9.]*\| ssh\| noser\| cw\)//g' | sed -e 's/ //g')"
+          during="$(echo "${{github.event.action}}" | grep -o -E ' [0-9][0-9.]*' | sed -e 's/ //')"
+          # Shard assignment: luci-* packages on shards
+          # 1..LUCI_SHARDS, everything else on the following
+          # NONLUCI_SHARDS shards (counts from the prepare job,
+          # sized to this round's selected package count), so each
+          # shard holds one package type.
+          fpkg="^${{ inputs.package }}$"
+          during=""
+          SHARD="${{ matrix.shard }}"
+          LUCI_SHARDS=1
+          NONLUCI_SHARDS=1
+          SHARD_COUNT=$((LUCI_SHARDS + NONLUCI_SHARDS))
+          function in_this_shard(){
+            return 0
+          }
+          function comp(){
+             echo "compile $ipk"
+             cp -rf jell.b/$ipk package/feeds/jell/
+             if [[ $ipk != luci-* ]]; then
+              mv -f feeds/packages.b feeds/packages
+              mv feeds/packages/lang.b feeds/packages/lang
+              [ "$(grep "PKG_BUILD_DEPENDS" package/feeds/jell/$ipk/Makefile)" ] || mv feeds/packages/lang/node feeds/packages/lang/node.b
+             fi
+             # First attempt: parallel build, output goes to the step log.
+             # On failure, retry verbosely and keep the COMPLETE log in
+             # error_$ipk.log (it is uploaded as an artifact, see below).
+             # The old pipeline `| tee error_$ipk.log | grep -i "Error 2"`
+             # threw away the real error, and `|| rm -rf error_$ipk.log`
+             # deleted the log whenever the retry output lacked "Error 2".
+             # A log is deleted only if the retry itself succeeds
+             # (transient failure, nothing to diagnose).
+             (export GIT_CEILING_DIRECTORIES="$PWD"
+              if ! make package/$ipk/compile -j$(($(nproc)+1)); then
+                if make package/$ipk/compile V=s > error_$ipk.log 2>&1; then
+                  rm -f error_$ipk.log
+                fi
+              fi) || true
+             if [[ $ipk != luci-* ]]; then
+              mv -f feeds/packages/lang feeds/packages/lang.b 2>/dev/null || true
+              mv -f feeds/packages/lang.b/node.b feeds/packages/lang.b/node 2>/dev/null || true
+              mv -f feeds/packages feeds/packages.b
+              rm -rf package/feeds/jell/$ipk
+             fi
+            }
+          # scripts/feeds update clones feeds/jell shallow (--depth 1), so
+          # git log -1 -- <pkg> returns the HEAD commit date for EVERY
+          # package: selection was all-or-nothing by HEAD age, while the
+          # prepare job (full clone) counted the true subset and sized
+          # shards for it — 2026-12-12 an "incremental" round selected
+          # all ~866 packages into 1+1 shards. Unshallow first so both
+          # sides see the same per-package committer dates.
+          if [ "$(git -C feeds/jell rev-parse --is-shallow-repository 2>/dev/null)" = "true" ]; then
+            git -C feeds/jell fetch --unshallow --quiet || echo "WARNING: feeds/jell unshallow failed, selection dates unreliable"
+          fi
+          selected_pkgs=()
+          for ipk in $(ls jell.b | grep -E "$fpkg"); do
+            echo $ipk
+            if [[ "$fpkg" && ! "$during" ]]; then
+              if in_this_shard "$ipk"; then
+                selected_pkgs+=( "$ipk" )
+              else
+                echo "skip $ipk (shard ${SHARD}/${SHARD_COUNT})"
+              fi
+            else
+              # No API call here: the old curl cost 1 request per package
+              # (~863/job, ~4300 per 5-job batch) and burned the shared 5000/h
+              # quota (Update #148 failed on it 2026-11-29 01:15). feeds/jell
+              # is unshallowed above, so git log gives the same committer
+              # date the prepare job counted, with zero API calls.
+              gitdate="$(git -C feeds/jell log -1 --format=%ci -- "$ipk" 2>/dev/null)" || true
+              if [[ "$gitdate" && "$gitdate" != null ]]; then
+                gitdate="$(date -d "$gitdate" +%s)"
+                now="$(date +%s)"
+                [ "$during" ] || during="1.05"
+                durings=`echo "$during*60*60*24" | bc`
+                if [[ $(($gitdate + ${durings%.*})) -gt $now && $ipk != luci-base && $ipk != luci-mod-* ]]; then
+                  echo "$((($now - $gitdate)/60/60))" || true
+                  if in_this_shard "$ipk"; then
+                    selected_pkgs+=( "$ipk" )
+                  else
+                    echo "skip $ipk (shard ${SHARD}/${SHARD_COUNT})"
+                  fi
+                fi
+              fi
+            fi
+          done
+
+          luci_pkgs=()
+          other_pkgs=()
+          for ipk in "${selected_pkgs[@]}"; do
+            if [[ $ipk == luci-* ]]; then
+              luci_pkgs+=( "$ipk" )
+            else
+              other_pkgs+=( "$ipk" )
+            fi
+          done
+
+          # Batch-compile pure LuCI packages in groups of 40 to avoid hundreds
+          # of repeated OpenWrt make metadata startups; any failed batch falls
+          # back to per-package comp() so error_$ipk.log is preserved.
+          if [ ${#luci_pkgs[@]} -gt 0 ]; then
+            cp -rf jell.b/luci-lib-* package/feeds/jell/ 2>/dev/null || true
+            LUCI_BATCH=40
+            for ((i=0; i<${#luci_pkgs[@]}; i+=LUCI_BATCH)); do
+              batch=( "${luci_pkgs[@]:i:LUCI_BATCH}" )
+              targets=()
+              for ipk in "${batch[@]}"; do
+                cp -rf "jell.b/$ipk" package/feeds/jell/
+                targets+=( "package/$ipk/compile" )
+              done
+              echo "batch compile ${#batch[@]} luci packages ($((i+1))..$((i+${#batch[@]}))/${#luci_pkgs[@]})"
+              if ! (export GIT_CEILING_DIRECTORIES="$PWD"; make "${targets[@]}" -j$(($(nproc)+1))); then
+                echo "luci batch failed, falling back to per-package retry..."
+                for ipk in "${batch[@]}"; do
+                  comp
+                done
+              fi
+            done
+          fi
+
+          # Non-LuCI packages compile serially via comp() (each already
+          # builds with -j(nproc+1)). A one-make batch for all of them
+          # was tried 2026-12-11 (36a974d) and reverted: 98 packages
+          # took 242 min with 13 failures — no faster than serial,
+          # because non-luci compile is CPU-bound on 4 vCPUs and the
+          # batch only saves make startup overhead (and its fallback
+          # called comp() with feeds still restored, which killed the
+          # step). The fix for the 350-min cap is more, smaller shards
+          # (see in_this_shard above).
+          for ipk in "${other_pkgs[@]}"; do
+            comp
+          done
+        echo "status=success" >> $GITHUB_ENV
+
+    - name: Save rust/host cache to R2
+      if: always() && !inputs.seed_only && env.R2_CACHE_ENABLED == 'true' && steps.rust_cache.outputs.key != '' && steps.rust_cache.outputs.hit != 'true'
+      continue-on-error: true
+      env:
+        RUST_CACHE_KEY: ${{ steps.rust_cache.outputs.key }}
+        TARGET: ${{ matrix.target }}
+      run: bash scripts/save-rust-cache.sh
+
+    - name: Check space usage
+      if: always() && !inputs.seed_only
+      run: |
+        rm -rf _rust_host_cache
+        df -hT
+
+    - name: Generate package index
+      # if: always(): after a timeout-cancelled compile, rebuild the index
+      # from whatever packages finished, so the partial artifact still
+      # carries a usable Packages/Packages.gz or packages.adb.
+      if: always() && !inputs.seed_only
+      run: |
+        cd openwrt
+        make package/index V=s
+
+    - name: Organize files
+      # if: always(): assemble packages/ from a partial build too.
+      id: organize
+      if: always() && !inputs.seed_only
+      run: |
+        mkdir -p packages
+
+        PKG_DIR="openwrt/bin/packages"
+        if [ -d "$PKG_DIR" ]; then
+          echo "Searching for packages in ${PKG_DIR} ..."
+          find "$PKG_DIR" -path "*/jell/*" \( -name '*.ipk' -o -name '*.apk' \) -type f -exec cp -v {} packages/ \;
+
+          # 收集 SDK 自动生成的索引文件，供 apk/opkg update 使用
+          find "$PKG_DIR" -path "*/jell/*" \
+            \( -name 'Packages' -o -name 'Packages.gz' -o -name 'Packages.sig' \
+               -o -name 'packages.adb' -o -name 'packages.adb.*' \
+               -o -name 'APKINDEX*' \) \
+            -type f -exec cp -v {} packages/ \;
+        else
+          echo "WARNING: ${PKG_DIR} does not exist"
+        fi
+
+        # 25.12 publish needs the same host apk that ran make package/index
+        # (Ubuntu apk-tools cannot mkndx an OpenWrt-compatible packages.adb).
+        if [ -x openwrt/staging_dir/host/bin/apk ]; then
+          mkdir -p host-tools/lib
+          cp -L openwrt/staging_dir/host/bin/apk host-tools/apk
+          # The host apk's loader/rpath point at ../lib
+          # (staging_dir/host/lib); bundle the libs it needs so the
+          # publish job can run it standalone. Without them mkndx
+          # dies with exit 127 (run 48744625410 Publish 25.12).
+          for lib in $(ldd openwrt/staging_dir/host/bin/apk 2>/dev/null | awk '{print $3}' | grep '^/'); do
+            case "$lib" in
+              */staging_dir/host/lib/*) cp -L "$lib" host-tools/lib/ ;;
+            esac
+          done
+          cp -L openwrt/staging_dir/host/lib/ld-linux-*.so.2 host-tools/lib/ 2>/dev/null || true
+          echo "Bundled OpenWrt host apk + libs for publish mkndx"
+        fi
+
+        pkg_count=$(find packages -maxdepth 1 -type f \( -name '*.ipk' -o -name '*.apk' \) 2>/dev/null | wc -l)
+        echo "Total packages: ${pkg_count}"
+        if [ "$pkg_count" -eq 0 ]; then
+          echo "SKIP_R2_UPLOAD=true" >> $GITHUB_ENV
+        fi
+
+        echo "FIRMWARE=$PWD/packages" >> $GITHUB_ENV
+        Emoji=("🍂" "🐾" "🌸" "🐌" "🌿" "🐤" "💦" "💤" "💭" "⛅" "🌈" "🔥" "🍭" "🎉" "🤞" "✨" "🎁" "🎈" "🎨" "💋" "🍓" "🍕" "🍉" "💐" "🌴" "🙈" "🤡" "🍡")
+        echo "EMOJI=${Emoji[$[$RANDOM % ${#Emoji[@]}]]}" >> $GITHUB_ENV
+        if [[ $(ls -l openwrt/error* 2>/dev/null | grep "^-" | wc -l) -le 0 ]]; then
+           echo "NAME=${Emoji[$[$RANDOM % ${#Emoji[@]}]]} ${{ env.date2 }} ${{ env.SDK_VER }} ${{matrix.target}} ${{ env.EMOJI }}" >> $GITHUB_ENV
+        else
+           echo "NAME=🌸 ${{ env.date2 }} ${{ env.SDK_VER }} ${{matrix.target}} 🌸" >> $GITHUB_ENV
+        fi
+
+    - name: Upload build artifacts (packages + error logs)
+      # Handoff to the publish job AND the failure-evidence archive
+      # (P0-1/P1-1). Runs even if the job is cancelled (timeout-minutes)
+      # so partial results are never lost. Unconditional: the publish job
+      # depends on this artifact (the old UPLOAD_FIRMWARE_FOR_ARTIFACT
+      # flag must not gate it). Name carries matrix.sdk and matrix.shard:
+      # v4 artifact names must be unique per run (sdk alone used to
+      # collide only across SDKs; shards need their own suffix too). No
+      # date in the name: the build may cross midnight, the publish job
+      # matches by pattern. overwrite: true lets a re-run of the build
+      # job replace the previous attempt's artifact instead of failing
+      # on a duplicate name.
+      uses: actions/upload-artifact@main
+      if: always() && !inputs.seed_only
+      with:
+        # Per-shard name: publish merges packages-<target>-<sdk>-s* below.
+        name: packages-${{ matrix.target }}-${{ matrix.sdk }}-s${{ matrix.shard }}
+        path: |
+          packages
+          openwrt/error*.log
+          host-tools
+        if-no-files-found: warn
+        overwrite: true
+
+  # P0-1: publish is a separate short job. It downloads the artifact the
+  # build job uploaded and does release -> R2 -> website index -> VPS.
+  # It never compiles, so it finishes in minutes and is not exposed to
+  # the 6h job limit that used to kill the R2 upload.
+  publish:
+    # always(): run even if the build job failed or was cancelled by its
+    # timeout, so partial artifacts still get published. The owner check
+    # from the build job is repeated here so a skipped build cannot
+    # trigger a publish.
+    if: always() && !inputs.seed_only && (github.event.repository.owner.id == github.event.sender.id || ! github.event.sender.id)
+    needs: build
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+
+    name: Publish ${{matrix.target}} ${{matrix.sdk}}
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ["${{ inputs.target }}"]
+        sdk: ["${{ inputs.sdk }}"]
+
+    steps:
+    - name: Checkout
+      uses: actions/checkout@main
+      with:
+        fetch-depth: 0
+
+    - name: Load Settings.ini
+      # Same env as the build job's step, minus the `sed` line that
+      # patches devices/common/custom.sh (custom.sh is never run here).
+      run: |
+        source "${GITHUB_WORKSPACE}/devices/common/settings.ini"
+        echo "REPO_URL=${REPO_URL}" >> $GITHUB_ENV
+        echo "REPO_BRANCH=${REPO_BRANCH}" >> $GITHUB_ENV
+        echo "CONFIG_FILE=${CONFIG_FILE}" >> $GITHUB_ENV
+        echo "DIY_SH=${DIY_SH}" >> $GITHUB_ENV
+        echo "FREE_UP_DISK=${FREE_UP_DISK}" >> $GITHUB_ENV
+        echo "SSH_ACTIONS=${SSH_ACTIONS}" >> $GITHUB_ENV
+        echo "UPLOAD_BIN_DIR_FOR_ARTIFACT=${UPLOAD_BIN_DIR_FOR_ARTIFACT}" >> $GITHUB_ENV
+        echo "UPLOAD_FIRMWARE_FOR_ARTIFACT=${UPLOAD_FIRMWARE_FOR_ARTIFACT}" >> $GITHUB_ENV
+        echo "UPLOAD_FIRMWARE_FOR_RELEASE=${UPLOAD_FIRMWARE_FOR_RELEASE}" >> $GITHUB_ENV
+        echo "UPLOAD_FIRMWARE_TO_COWTRANSFER=${UPLOAD_FIRMWARE_TO_COWTRANSFER}" >> $GITHUB_ENV
+        echo "UPLOAD_FIRMWARE_TO_WETRANSFER=${UPLOAD_FIRMWARE_TO_WETRANSFER}" >> $GITHUB_ENV
+        if [[ "${{matrix.target}}" == arm_* ]]; then
+        echo "REPO_TOKEN=${{ secrets.TOKEN_KENZO7 }}" >> $GITHUB_ENV
+        else
+        echo "REPO_TOKEN=${{ secrets.TOKEN_KENZO8 }}" >> $GITHUB_ENV
+        fi
+
+    - name: Get current date
+      id: date
+      run: |
+        echo "date=$(date +'%Y.%m.%d-%H/%M')" >> $GITHUB_ENV
+        echo "date2=$(date +'%Y.%m.%d')" >> $GITHUB_ENV
+        echo "date3=$(date +'%m.%d')" >> $GITHUB_ENV
+
+    - name: Download build artifacts
+      # Per-shard artifacts: packages-<target>-<sdk>-sN. Download into
+      # separate dirs (merge-multiple: false) so each shard's official
+      # Packages / packages.adb from `make package/index` is preserved;
+      # the next step merges them. continue-on-error: build may have
+      # died before uploading; Prepare then sets SKIP_R2_UPLOAD.
+      uses: actions/download-artifact@main
+      continue-on-error: true
+      if: always()
+      with:
+        pattern: packages-${{ matrix.target }}-${{ matrix.sdk }}-*
+        path: _shards
+        merge-multiple: false
+
+    - name: Merge shard packages and official indexes
+      # Shards partition packages by cksum%2 (no overlap). Reuse each
+      # shard's `make package/index` output instead of a home-grown
+      # indexer: concat Packages text + gzip; mkndx apks with the
+      # OpenWrt host apk bundled from the build. Packages.sig is dropped
+      # (CONFIG_SIGNATURE_CHECK=n; merged content would invalidate it).
+      if: always()
+      run: |
+        set -euo pipefail
+        mkdir -p packages openwrt host-tools
+
+        shopt -s nullglob
+        shard_dirs=( _shards/*/ )
+        if [ ${#shard_dirs[@]} -eq 0 ]; then
+          echo "WARNING: no shard artifacts under _shards/"
+          # Keep empty packages/ so Prepare can set SKIP_R2_UPLOAD.
+          exit 0
+        fi
+
+        for d in "${shard_dirs[@]}"; do
+          echo "Merging from $d"
+          if [ -d "${d}packages" ]; then
+            find "${d}packages" -maxdepth 1 -type f \( -name '*.ipk' -o -name '*.apk' \) \
+              -exec cp -t packages/ {} +
+          fi
+          if [ -d "${d}openwrt" ]; then
+            find "${d}openwrt" -maxdepth 1 -type f -name 'error_*.log' \
+              -exec cp -t openwrt/ {} + 2>/dev/null || true
+          fi
+          if [ ! -x host-tools/apk ] && [ -f "${d}host-tools/apk" ]; then
+            cp -L "${d}host-tools/apk" host-tools/apk
+            chmod +x host-tools/apk
+            # apk's loader/rpath resolve ../lib relative to host-tools/;
+            # restore the bundled libs there, and keep a copy under
+            # host-tools/lib for $ORIGIN/lib style rpaths.
+            if [ -d "${d}host-tools/lib" ]; then
+              mkdir -p lib host-tools/lib
+              cp -a "${d}host-tools/lib/." lib/
+              cp -a "${d}host-tools/lib/." host-tools/lib/
+              # Artifact round-trip strips the loader's exec bit;
+              # apk's wrapper execs ../lib/ld-linux-*.so.2 directly
+              # and dies with Permission denied (exit 126) without it.
+              chmod +x lib/ld-linux-*.so.2 host-tools/lib/ld-linux-*.so.2 2>/dev/null || true
+            fi
+          fi
+        done
+
+        ipk_count=$(find packages -maxdepth 1 -type f -name '*.ipk' 2>/dev/null | wc -l)
+        apk_count=$(find packages -maxdepth 1 -type f -name '*.apk' 2>/dev/null | wc -l)
+        echo "Merged packages: ${ipk_count} ipk, ${apk_count} apk"
+
+        # --- opkg index: concatenate official per-shard Packages ---
+        rm -f packages/Packages packages/Packages.gz packages/Packages.sig
+        : > packages/Packages.merge
+        for d in "${shard_dirs[@]}"; do
+          if [ -f "${d}packages/Packages" ]; then
+            # Ensure a blank line between shard blocks.
+            if [ -s packages/Packages.merge ]; then
+              printf '\n' >> packages/Packages.merge
+            fi
+            cat "${d}packages/Packages" >> packages/Packages.merge
+          elif [ -f "${d}packages/Packages.gz" ]; then
+            if [ -s packages/Packages.merge ]; then
+              printf '\n' >> packages/Packages.merge
+            fi
+            gzip -dc "${d}packages/Packages.gz" >> packages/Packages.merge
+          fi
+        done
+        if [ -s packages/Packages.merge ]; then
+          # Collapse runs of blank lines to a single separator (join noise).
+          awk 'BEGIN{b=0} /^$/{b++; if(b<=1) print; next} {b=0; print}' \
+            packages/Packages.merge > packages/Packages
+          gzip -9nc packages/Packages > packages/Packages.gz
+          echo "Merged official Packages from shards -> Packages.gz"
+        else
+          rm -f packages/Packages
+          echo "No official Packages found in shards"
+        fi
+        rm -f packages/Packages.merge
+        # Stale per-shard signatures must not be published for merged content.
+        rm -f packages/Packages.sig
+        # Drop any collided/partial apk indexes copied above; rebuild below.
+        rm -f packages/packages.adb packages/packages.adb.* \
+              packages/APKINDEX* packages/APKINDEX*.tar.gz 2>/dev/null || true
+
+        # --- apk index: OpenWrt host apk mkndx over merged *.apk ---
+        if [ "$apk_count" -gt 0 ]; then
+          if [ ! -x host-tools/apk ]; then
+            echo "ERROR: ${apk_count} apk package(s) present but OpenWrt host apk was not in any shard artifact" >&2
+            echo "Refusing to publish without a valid packages.adb (would overwrite remote with a broken feed)." >&2
+            exit 1
+          fi
+          # Flags mirror openwrt package/Makefile index target (unsigned feed).
+          mkdir -p /tmp/apk-mkndx-root
+          (
+            cd packages
+            ../host-tools/apk mkndx \
+              --root /tmp/apk-mkndx-root \
+              --keys-dir /tmp/apk-mkndx-root \
+              --allow-untrusted \
+              --output packages.adb \
+              *.apk
+          )
+          echo "Built packages.adb with OpenWrt host apk for ${apk_count} apk(s)"
+        fi
+
+
+    - name: Verify summary (dry-run, nothing uploaded)
+      if: always()
+      run: |
+        echo "=== packages/ ==="
+        ls -lh packages/ || true
+        pkg_count=$(find packages -maxdepth 1 -type f \( -name '*.ipk' -o -name '*.apk' \) 2>/dev/null | wc -l)
+        echo "package files: ${pkg_count}"
+        if [ "${{ inputs.sdk }}" = "25.12" ]; then
+          test -s packages/packages.adb && echo "packages.adb OK (mkndx chain verified)"
+        else
+          test -s packages/Packages.gz && echo "Packages.gz OK (index chain verified)"
+        fi
+        [ "$pkg_count" -gt 0 ] || { echo "FAIL: no package produced"; exit 1; }
+        echo "VERIFY-SINGLE PASS: ${{ inputs.target }} ${{ inputs.sdk }} ${{ inputs.package }}"
+
