@@ -9,7 +9,11 @@ name: Cleanup Drifted 27 Packages
 #   openwrt-feed/<sdk>/<target>/ and openwrt-feed/jell/<sdk>/<target>/,
 #   counts per prefix, and checks whether a 26.* counterpart file
 #   exists in the same prefix. Full list is uploaded as an artifact.
-# mode=delete: not implemented yet; added after the list is reviewed.
+# mode=delete: per prefix, build the replacement index first
+#   (24.10: filter 27.* stanzas out of Packages; 25.12: host apk
+#   mkndx over the remaining apks), then delete the drifted files,
+#   then upload the new index. scope=trial limits it to
+#   openwrt-feed/jell/25.12/x86_64; scope=all covers every prefix.
 #
 # Drifted filename shape (date-versioned luci packages):
 #   <pkg>_27.<day>.<digits>~<hash>_<arch>.ipk
@@ -28,6 +32,14 @@ on:
         options:
           - list
           - delete
+      scope:
+        description: 'delete scope: trial = jell/25.12/x86_64 only; all = every prefix'
+        required: false
+        default: 'trial'
+        type: choice
+        options:
+          - trial
+          - all
 
 env:
   R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
@@ -38,7 +50,7 @@ env:
 jobs:
   cleanup:
     runs-on: ubuntu-26.04
-    timeout-minutes: 60
+    timeout-minutes: 180
     steps:
       - name: Install rclone and configure R2
         run: |
@@ -122,12 +134,113 @@ jobs:
             summary.txt
           if-no-files-found: warn
 
-      - name: Delete mode placeholder
+      - name: Delete drifted files and rebuild indexes
         if: inputs.mode == 'delete'
         run: |
-          echo "Delete mode is not implemented yet."
-          echo "Review the list-mode inventory first, then implement:"
-          echo "  1. rclone delete the drifted files"
-          echo "  2. rebuild 24.10 Packages/Packages.gz (filter 27.* stanzas)"
-          echo "  3. rebuild 25.12 packages.adb (host apk mkndx over remaining apks)"
-          exit 1
+          set -euo pipefail
+          DRIFT_RE='(_|-)27\.[0-9]+\.[0-9]+~[0-9a-f]+(-r[0-9]+)?(_[^/]*)?\.(ipk|apk)$'
+
+          # Host apk for 25.12 mkndx, from the R2-cached SDK tarball.
+          # Verified runnable BEFORE anything is deleted; per prefix
+          # the new index is also built before deletion, so a failure
+          # leaves the feed untouched.
+          mkdir -p host-tools/lib sdk-extract
+          rclone copyto "r2:${R2_BUCKET}/sdk-cache/25.12/x86_64/sdk.tar.zst" sdk.tar.zst
+          tar --zstd -xf sdk.tar.zst -C sdk-extract --wildcards \
+            '*/staging_dir/host/bin/apk' '*/staging_dir/host/lib/*' 2>/dev/null || true
+          apk_bin=$(find sdk-extract -path '*/staging_dir/host/bin/apk' -type f | head -1)
+          if [ -z "$apk_bin" ]; then
+            echo "ERROR: no host apk in SDK tarball"
+            find sdk-extract | head -20
+            exit 1
+          fi
+          cp -L "$apk_bin" host-tools/apk
+          chmod +x host-tools/apk
+          host_lib="$(dirname "$(dirname "$apk_bin")")/lib"
+          cp -a "$host_lib/." host-tools/lib/ 2>/dev/null || true
+          mkdir -p lib
+          cp -a host-tools/lib/. lib/ 2>/dev/null || true
+          ./host-tools/apk --version
+
+          clean_prefix() {
+            local prefix="$1"
+            local files drifted dcount work
+            files=$(rclone lsf "r2:${R2_BUCKET}/${prefix}/" --files-only 2>/dev/null || true)
+            drifted=$(printf '%s\n' "$files" | grep -E "$DRIFT_RE" || true)
+            dcount=$(printf '%s\n' "$drifted" | grep -c . || true)
+            echo "=== ${prefix}: ${dcount} drifted"
+            if [ "$dcount" -eq 0 ]; then
+              return 0
+            fi
+            work=$(mktemp -d)
+            case "$prefix" in
+              */25.12/*)
+                printf '%s\n' "$files" | grep -E '\.apk$' | grep -vE "$DRIFT_RE" > "$work/keep.txt" || true
+                mkdir -p "$work/apks"
+                rclone copy "r2:${R2_BUCKET}/${prefix}/" "$work/apks/" \
+                  --files-from "$work/keep.txt" --transfers 16
+                mkdir -p /tmp/apk-mkndx-root
+                ( cd "$work/apks" && "$GITHUB_WORKSPACE/host-tools/apk" mkndx \
+                    --root /tmp/apk-mkndx-root \
+                    --keys-dir /tmp/apk-mkndx-root \
+                    --allow-untrusted \
+                    --output "$work/packages.adb" \
+                    *.apk )
+                echo "new packages.adb: $(stat -c%s "$work/packages.adb") bytes from $(grep -c . "$work/keep.txt" || true) apks"
+                ;;
+              */24.10/*)
+                if rclone copyto "r2:${R2_BUCKET}/${prefix}/Packages" "$work/Packages.orig" 2>/dev/null; then
+                  :
+                elif rclone copyto "r2:${R2_BUCKET}/${prefix}/Packages.gz" "$work/Packages.gz.orig" 2>/dev/null; then
+                  gzip -dc "$work/Packages.gz.orig" > "$work/Packages.orig"
+                else
+                  echo "WARNING: no Packages index in ${prefix}"
+                fi
+                if [ -f "$work/Packages.orig" ]; then
+                  awk 'BEGIN{RS=""; ORS="\n\n"} $0 !~ /\nVersion: 27\.[0-9]+\.[0-9]+~/ && $0 !~ /^Version: 27\.[0-9]+\.[0-9]+~/' \
+                    "$work/Packages.orig" > "$work/Packages"
+                  gzip -9nc "$work/Packages" > "$work/Packages.gz"
+                  echo "Packages stanzas: $(grep -c '^Package:' "$work/Packages.orig" || true) -> $(grep -c '^Package:' "$work/Packages" || true)"
+                fi
+                ;;
+            esac
+            printf '%s\n' "$drifted" > "$work/drifted.txt"
+            rclone delete "r2:${R2_BUCKET}/${prefix}/" --files-from "$work/drifted.txt"
+            echo "deleted ${dcount} drifted files from ${prefix}"
+            case "$prefix" in
+              */25.12/*)
+                rclone copyto "$work/packages.adb" "r2:${R2_BUCKET}/${prefix}/packages.adb"
+                ;;
+              */24.10/*)
+                if [ -f "$work/Packages" ]; then
+                  rclone copyto "$work/Packages" "r2:${R2_BUCKET}/${prefix}/Packages"
+                  rclone copyto "$work/Packages.gz" "r2:${R2_BUCKET}/${prefix}/Packages.gz"
+                  rclone deletefile "r2:${R2_BUCKET}/${prefix}/Packages.sig" 2>/dev/null || true
+                fi
+                ;;
+            esac
+            # Verify: no drifted files remain in the prefix.
+            local left
+            left=$(rclone lsf "r2:${R2_BUCKET}/${prefix}/" --files-only 2>/dev/null | grep -cE "$DRIFT_RE" || true)
+            echo "verify ${prefix}: ${left} drifted files remain"
+            if [ "$left" -ne 0 ]; then
+              echo "ERROR: drifted files remain in ${prefix}"
+              exit 1
+            fi
+            rm -rf "$work"
+          }
+
+          if [ "${{ inputs.scope }}" = "trial" ]; then
+            clean_prefix "openwrt-feed/jell/25.12/x86_64"
+          else
+            for base in "openwrt-feed" "openwrt-feed/jell"; do
+              sdks=$(rclone lsd "r2:${R2_BUCKET}/${base}/" 2>/dev/null | awk '{print $NF}' | grep -E '^[0-9]+\.[0-9]+$' || true)
+              for sdk in $sdks; do
+                targets=$(rclone lsd "r2:${R2_BUCKET}/${base}/${sdk}/" 2>/dev/null | awk '{print $NF}' || true)
+                for target in $targets; do
+                  clean_prefix "${base}/${sdk}/${target}"
+                done
+              done
+            done
+          fi
+          echo "cleanup done (scope=${{ inputs.scope }})"
