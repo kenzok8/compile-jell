@@ -146,17 +146,21 @@ jobs:
           # leaves the feed untouched.
           mkdir -p host-tools/lib sdk-extract
           rclone copyto "r2:${R2_BUCKET}/sdk-cache/25.12/x86_64/sdk.tar.zst" sdk.tar.zst
+          # Whole bin/ + lib/: staging_dir/host/bin/apk is a wrapper
+          # around a hidden .apk.bin next to it (trial run
+          # 48921921672 died exit 127 extracting apk alone).
           tar --zstd -xf sdk.tar.zst -C sdk-extract --wildcards \
-            '*/staging_dir/host/bin/apk' '*/staging_dir/host/lib/*' 2>/dev/null || true
-          apk_bin=$(find sdk-extract -path '*/staging_dir/host/bin/apk' -type f | head -1)
+            '*/staging_dir/host/bin/*' '*/staging_dir/host/lib/*' 2>/dev/null || true
+          apk_bin=$(find sdk-extract -path '*/staging_dir/host/bin/apk' | head -1)
           if [ -z "$apk_bin" ]; then
             echo "ERROR: no host apk in SDK tarball"
             find sdk-extract | head -20
             exit 1
           fi
-          cp -L "$apk_bin" host-tools/apk
-          chmod +x host-tools/apk
-          host_lib="$(dirname "$(dirname "$apk_bin")")/lib"
+          host_bin="$(dirname "$apk_bin")"
+          cp -a "$host_bin/." host-tools/
+          chmod +x host-tools/apk 2>/dev/null || true
+          host_lib="$(dirname "$host_bin")/lib"
           cp -a "$host_lib/." host-tools/lib/ 2>/dev/null || true
           mkdir -p lib
           cp -a host-tools/lib/. lib/ 2>/dev/null || true
