@@ -897,7 +897,16 @@ jobs:
         mkdir -p packages openwrt host-tools
 
         shopt -s nullglob
-        shard_dirs=( _shards/*/ )
+        # download-artifact with a single matching artifact extracts
+        # flat into _shards/ (no per-artifact subdir), so a 1-shard
+        # round would merge host-tools/ and packages/ as "shards"
+        # and find zero packages (Verify-Single first run,
+        # 2026-12-12). Normalize: flat layout = one shard at _shards/.
+        if [ -d _shards/packages ] || [ -d _shards/host-tools ]; then
+          shard_dirs=( _shards/ )
+        else
+          shard_dirs=( _shards/*/ )
+        fi
         if [ ${#shard_dirs[@]} -eq 0 ]; then
           echo "WARNING: no shard artifacts under _shards/"
           # Keep empty packages/ so Prepare can set SKIP_R2_UPLOAD.
