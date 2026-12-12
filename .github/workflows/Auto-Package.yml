@@ -205,6 +205,10 @@ jobs:
       env:
         DEBIAN_FRONTEND: noninteractive
       run: |
+        # Runner image's Microsoft apt source intermittently 403s and
+        # kills apt-get update (exit 100, run 48943517811); the build
+        # needs nothing from it, so drop it before updating.
+        sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/*microsoft*.sources
         sudo -E apt-get -qq update
         sudo -E apt-get -qq install build-essential libncurses-dev zlib1g-dev gawk git \
         gettext libssl-dev xsltproc rsync wget unzip rclone zstd \
