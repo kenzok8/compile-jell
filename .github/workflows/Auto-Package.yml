@@ -924,6 +924,10 @@ jobs:
               mkdir -p lib host-tools/lib
               cp -a "${d}host-tools/lib/." lib/
               cp -a "${d}host-tools/lib/." host-tools/lib/
+              # Artifact round-trip strips the loader's exec bit;
+              # apk's wrapper execs ../lib/ld-linux-*.so.2 directly
+              # and dies with Permission denied (exit 126) without it.
+              chmod +x lib/ld-linux-*.so.2 host-tools/lib/ld-linux-*.so.2 2>/dev/null || true
             fi
           fi
         done
