@@ -679,7 +679,8 @@ jobs:
           # via the bundled loader; without it mkndx dies exit 127
           # "cannot open shared object file" (Verify-Single,
           # 2026-12-12). Bundle the real binary too.
-          cp -L openwrt/staging_dir/host/bin/.apk.bin host-tools/ 2>/dev/null || true
+          # Rename non-hidden: upload-artifact drops hidden files.
+          cp -L openwrt/staging_dir/host/bin/.apk.bin host-tools/apk.bin 2>/dev/null || true
           # The host apk's loader/rpath point at ../lib
           # (staging_dir/host/lib); bundle the libs it needs so the
           # publish job can run it standalone. Without them mkndx
@@ -842,7 +843,7 @@ jobs:
           fi
           if [ ! -x host-tools/apk ] && [ -f "${d}host-tools/apk" ]; then
             cp -L "${d}host-tools/apk" host-tools/apk
-            cp -L "${d}host-tools/.apk.bin" host-tools/ 2>/dev/null || true
+            cp -L "${d}host-tools/apk.bin" host-tools/.apk.bin 2>/dev/null || true
             chmod +x host-tools/apk host-tools/.apk.bin 2>/dev/null || true
             # apk's loader/rpath resolve ../lib relative to host-tools/;
             # restore the bundled libs there, and keep a copy under
