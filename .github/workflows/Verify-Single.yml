@@ -685,10 +685,13 @@ jobs:
           # (staging_dir/host/lib); bundle the libs it needs so the
           # publish job can run it standalone. Without them mkndx
           # dies with exit 127 (run 48744625410 Publish 25.12).
-          for lib in $(ldd openwrt/staging_dir/host/bin/apk 2>/dev/null | awk '{print $3}' | grep '^/'); do
-            case "$lib" in
-              */staging_dir/host/lib/*) cp -L "$lib" host-tools/lib/ ;;
-            esac
+          # Bundle every ldd-resolved lib, not just staging ones:
+          # the wrapper's loader searches ../lib, and system libs
+          # like libpthread.so.0 are not found there (exit 127,
+          # Verify-Single 2026-12-12). ldd on the wrapper script
+          # resolves through to .apk.bin's deps.
+          for lib in $(ldd openwrt/staging_dir/host/bin/.apk.bin 2>/dev/null | awk '{print $3}' | grep '^/'); do
+            cp -L "$lib" host-tools/lib/ 2>/dev/null || true
           done
           cp -L openwrt/staging_dir/host/lib/ld-linux-*.so.2 host-tools/lib/ 2>/dev/null || true
           echo "Bundled OpenWrt host apk + libs for publish mkndx"
