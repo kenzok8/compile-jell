@@ -70,16 +70,20 @@ jobs:
       matrix:
         target: ["${{ github.event.client_payload.target || inputs.target }}"]
         sdk: ["24.10", "25.12"]
-        # 10 shards by package type: luci-* on shards 1-2 (hash%2),
-        # everything else on shards 3-10 (hash%8) — see
-        # in_this_shard() in the Compile step. One run carries all 10
+        # 12 shards by package type: luci-* on shards 1-4 (hash%4),
+        # everything else on shards 5-12 (hash%8) — see
+        # in_this_shard() in the Compile step. One run carries all 12
         # shards so Publish merges them into a single complete index;
         # splitting across dispatches would let each publish overwrite
         # the feed index with only its own packages.
         # (2026-12-11: non-luci went 4 -> 8 shards; at 4 shards each
         # held ~96 packages and serial compile took 275-349 min,
-        # against the 350-min job cap. ~49 packages/shard now.)
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        # against the 350-min job cap. ~49 packages/shard now.
+        # 2026-12-12: luci went 2 -> 4 shards; 25.12 luci shards took
+        # 323/348 min at 2 shards, against the same cap, while 24.10
+        # luci took 46/51 min. One target is now 24 jobs, over the
+        # 20-concurrency cap; excess jobs queue inside the run.)
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
         
     steps:
     - name: Checkout
@@ -488,22 +492,22 @@ jobs:
           echo -e "$(($(nproc)+1)) thread compile"
           fpkg="$(echo "${{github.event.action}}" | sed -e 's/\(aarch64_generic\|x86_64\|i386_pentium4\|arm_arm1176jzf-s_vfp\|aarch64_cortex-a72\|arm_cortex-a7\|arm_cortex-a7_neon-vfpv4\|arm_cortex-a9\|arm_cortex-a15_neon-vfpv4\|arm_cortex-a5_vfpv4\|mipsel_24kc\|mips_24kc\|aarch64_cortex-a53\|arm_xscale\|arm_cortex-a9_vfpv3-d16\| [0-9][0-9.]*\| ssh\| noser\| cw\)//g' | sed -e 's/ //g')"
           during="$(echo "${{github.event.action}}" | grep -o -E ' [0-9][0-9.]*' | sed -e 's/ //')"
-          # Shard assignment: luci-* packages on shards 1-2 (hash%2),
-          # everything else on shards 3-10 (hash%8), so the same package
+          # Shard assignment: luci-* packages on shards 1-4 (hash%4),
+          # everything else on shards 5-12 (hash%8), so the same package
           # always lands on the same shard across runs and each shard
           # holds one package type. SHARD_COUNT must match the matrix
           # shard list (it was hardcoded 1: a matrix-only change left
           # shard 2+ empty).
           SHARD="${{ matrix.shard }}"
-          SHARD_COUNT=10
+          SHARD_COUNT=12
           function in_this_shard(){
             local pkg="$1"
             local h
             h=$(printf '%s' "$pkg" | cksum | awk '{print $1}')
             if [[ "$pkg" == luci-* ]]; then
-              [ $(( h % 2 + 1 )) -eq "$SHARD" ]
+              [ $(( h % 4 + 1 )) -eq "$SHARD" ]
             else
-              [ $(( h % 8 + 3 )) -eq "$SHARD" ]
+              [ $(( h % 8 + 5 )) -eq "$SHARD" ]
             fi
           }
           function comp(){
@@ -663,9 +667,19 @@ jobs:
         # 25.12 publish needs the same host apk that ran make package/index
         # (Ubuntu apk-tools cannot mkndx an OpenWrt-compatible packages.adb).
         if [ -x openwrt/staging_dir/host/bin/apk ]; then
-          mkdir -p host-tools
+          mkdir -p host-tools/lib
           cp -L openwrt/staging_dir/host/bin/apk host-tools/apk
-          echo "Bundled OpenWrt host apk for publish mkndx"
+          # The host apk's loader/rpath point at ../lib
+          # (staging_dir/host/lib); bundle the libs it needs so the
+          # publish job can run it standalone. Without them mkndx
+          # dies with exit 127 (run 48744625410 Publish 25.12).
+          for lib in $(ldd openwrt/staging_dir/host/bin/apk 2>/dev/null | awk '{print $3}' | grep '^/'); do
+            case "$lib" in
+              */staging_dir/host/lib/*) cp -L "$lib" host-tools/lib/ ;;
+            esac
+          done
+          cp -L openwrt/staging_dir/host/lib/ld-linux-*.so.2 host-tools/lib/ 2>/dev/null || true
+          echo "Bundled OpenWrt host apk + libs for publish mkndx"
         fi
 
         pkg_count=$(find packages -maxdepth 1 -type f \( -name '*.ipk' -o -name '*.apk' \) 2>/dev/null | wc -l)
@@ -703,7 +717,7 @@ jobs:
         path: |
           packages
           openwrt/error*.log
-          host-tools/apk
+          host-tools
         if-no-files-found: warn
         overwrite: true
 
@@ -809,6 +823,14 @@ jobs:
           if [ ! -x host-tools/apk ] && [ -f "${d}host-tools/apk" ]; then
             cp -L "${d}host-tools/apk" host-tools/apk
             chmod +x host-tools/apk
+            # apk's loader/rpath resolve ../lib relative to host-tools/;
+            # restore the bundled libs there, and keep a copy under
+            # host-tools/lib for $ORIGIN/lib style rpaths.
+            if [ -d "${d}host-tools/lib" ]; then
+              mkdir -p lib host-tools/lib
+              cp -a "${d}host-tools/lib/." lib/
+              cp -a "${d}host-tools/lib/." host-tools/lib/
+            fi
           fi
         done
 
