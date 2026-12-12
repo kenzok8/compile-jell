@@ -619,6 +619,16 @@ jobs:
               rm -rf package/feeds/jell/$ipk
              fi
             }
+          # scripts/feeds update clones feeds/jell shallow (--depth 1), so
+          # git log -1 -- <pkg> returns the HEAD commit date for EVERY
+          # package: selection was all-or-nothing by HEAD age, while the
+          # prepare job (full clone) counted the true subset and sized
+          # shards for it — 2026-12-12 an "incremental" round selected
+          # all ~866 packages into 1+1 shards. Unshallow first so both
+          # sides see the same per-package committer dates.
+          if [ "$(git -C feeds/jell rev-parse --is-shallow-repository 2>/dev/null)" = "true" ]; then
+            git -C feeds/jell fetch --unshallow --quiet || echo "WARNING: feeds/jell unshallow failed, selection dates unreliable"
+          fi
           selected_pkgs=()
           for ipk in $(ls jell.b | grep -E "$fpkg"); do
             echo $ipk
@@ -631,9 +641,9 @@ jobs:
             else
               # No API call here: the old curl cost 1 request per package
               # (~863/job, ~4300 per 5-job batch) and burned the shared 5000/h
-              # quota (Update #148 failed on it 2026-11-29 01:15). feeds/jell is
-              # a full clone from `scripts/feeds update`, so git log gives the
-              # same committer date with zero API calls.
+              # quota (Update #148 failed on it 2026-11-29 01:15). feeds/jell
+              # is unshallowed above, so git log gives the same committer
+              # date the prepare job counted, with zero API calls.
               gitdate="$(git -C feeds/jell log -1 --format=%ci -- "$ipk" 2>/dev/null)" || true
               if [[ "$gitdate" && "$gitdate" != null ]]; then
                 gitdate="$(date -d "$gitdate" +%s)"
