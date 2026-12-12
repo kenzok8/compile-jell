@@ -1,0 +1,133 @@
+name: Cleanup Drifted 27 Packages
+
+# One-off cleanup for the +1-year version drift (offset code removed
+# 2026-12-08 in 8429924; new builds are 26.*). Old 27.* package files
+# are still in R2 and in the feed indexes, and because 27.* sorts
+# above 26.*, clients holding a 27.* build never upgrade to 26.*.
+#
+# mode=list (default): read-only. Lists every drifted file under
+#   openwrt-feed/<sdk>/<target>/ and openwrt-feed/jell/<sdk>/<target>/,
+#   counts per prefix, and checks whether a 26.* counterpart file
+#   exists in the same prefix. Full list is uploaded as an artifact.
+# mode=delete: not implemented yet; added after the list is reviewed.
+#
+# Drifted filename shape (date-versioned luci packages):
+#   <pkg>_27.<day>.<digits>~<hash>_<arch>.ipk
+#   <pkg>-27.<day>.<digits>~<hash>[-rN].apk
+# Matching is anchored to that shape so a package whose upstream
+# version is legitimately 27.x is not swept up.
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'list = read-only inventory; delete = remove drifted files and rebuild indexes'
+        required: true
+        default: 'list'
+        type: choice
+        options:
+          - list
+          - delete
+
+env:
+  R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+  R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+  R2_BUCKET: ${{ secrets.R2_BUCKET }}
+  R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    steps:
+      - name: Install rclone and configure R2
+        run: |
+          sudo apt-get -qq update
+          sudo apt-get -qq install -y rclone
+          mkdir -p ~/.config/rclone
+          cat > ~/.config/rclone/rclone.conf <<EOF
+          [r2]
+          type = s3
+          provider = Cloudflare
+          access_key_id = ${{ env.R2_ACCESS_KEY_ID }}
+          secret_access_key = ${{ env.R2_SECRET_ACCESS_KEY }}
+          endpoint = ${R2_ENDPOINT}
+          acl = private
+          no_check_bucket = true
+          EOF
+          echo "rclone configured"
+
+      - name: Inventory drifted 27.* packages
+        if: inputs.mode == 'list'
+        run: |
+          set -uo pipefail
+          # Drifted filename patterns (ipk and apk shapes).
+          DRIFT_RE='(_|-)27\.[0-9]+\.[0-9]+~[0-9a-f]+(-r[0-9]+)?(_[^/]*)?\.(ipk|apk)$'
+          : > drifted-list.txt
+          : > summary.txt
+
+          scan_prefix() {
+            local prefix="$1"
+            local files drifted total with_counterpart=0 without_counterpart=0
+            files=$(rclone lsf "r2:${R2_BUCKET}/${prefix}/" --files-only 2>/dev/null || true)
+            total=$(printf '%s\n' "$files" | grep -c . || true)
+            drifted=$(printf '%s\n' "$files" | grep -E "$DRIFT_RE" || true)
+            local dcount
+            dcount=$(printf '%s\n' "$drifted" | grep -c . || true)
+            if [ "$dcount" -gt 0 ]; then
+              # Counterpart check: same package name with a 26.* file
+              # in the same prefix.
+              while IFS= read -r f; do
+                [ -n "$f" ] || continue
+                local pkg
+                pkg=$(printf '%s' "$f" | sed -E 's/(_|-)27\..*//')
+                if printf '%s\n' "$files" | grep -qE "^${pkg}(_|-)26\."; then
+                  with_counterpart=$((with_counterpart+1))
+                  echo "${prefix}/${f}	[has 26.* counterpart]" >> drifted-list.txt
+                else
+                  without_counterpart=$((without_counterpart+1))
+                  echo "${prefix}/${f}	[NO 26.* counterpart]" >> drifted-list.txt
+                fi
+              done <<< "$drifted"
+            fi
+            echo "${prefix}: ${dcount} drifted / ${total} files (with 26.* counterpart: ${with_counterpart}, without: ${without_counterpart})" | tee -a summary.txt
+          }
+
+          # Discover SDK dirs (e.g. 24.10, 25.12) at both levels.
+          for base in "openwrt-feed" "openwrt-feed/jell"; do
+            sdks=$(rclone lsd "r2:${R2_BUCKET}/${base}/" 2>/dev/null | awk '{print $NF}' | grep -E '^[0-9]+\.[0-9]+$' || true)
+            for sdk in $sdks; do
+              targets=$(rclone lsd "r2:${R2_BUCKET}/${base}/${sdk}/" 2>/dev/null | awk '{print $NF}' || true)
+              for target in $targets; do
+                scan_prefix "${base}/${sdk}/${target}"
+              done
+            done
+          done
+
+          echo "----- summary -----"
+          cat summary.txt
+          echo "total drifted: $(grep -c . drifted-list.txt || true)"
+          echo "----- samples (first 20) -----"
+          head -20 drifted-list.txt
+          echo "----- no-counterpart samples (first 20) -----"
+          grep "NO 26" drifted-list.txt | head -20 || true
+
+      - name: Upload inventory
+        if: inputs.mode == 'list'
+        uses: actions/upload-artifact@main
+        with:
+          name: drifted-27-inventory
+          path: |
+            drifted-list.txt
+            summary.txt
+          if-no-files-found: warn
+
+      - name: Delete mode placeholder
+        if: inputs.mode == 'delete'
+        run: |
+          echo "Delete mode is not implemented yet."
+          echo "Review the list-mode inventory first, then implement:"
+          echo "  1. rclone delete the drifted files"
+          echo "  2. rebuild 24.10 Packages/Packages.gz (filter 27.* stanzas)"
+          echo "  3. rebuild 25.12 packages.adb (host apk mkndx over remaining apks)"
+          exit 1
