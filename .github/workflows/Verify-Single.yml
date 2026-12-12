@@ -685,13 +685,16 @@ jobs:
           # (staging_dir/host/lib); bundle the libs it needs so the
           # publish job can run it standalone. Without them mkndx
           # dies with exit 127 (run 48744625410 Publish 25.12).
-          # Bundle every ldd-resolved lib, not just staging ones:
-          # the wrapper's loader searches ../lib, and system libs
-          # like libpthread.so.0 are not found there (exit 127,
-          # Verify-Single 2026-12-12). ldd on the wrapper script
-          # resolves through to .apk.bin's deps.
+          # Bundle only staging libs (libapk etc.). System libs
+          # (libc/libpthread) must come from the Publish runner:
+          # bundling the build runner's libc.so.6 against the
+          # staging loader dies with GLIBC version mismatch
+          # (Verify-Single 2026-12-12). Publish runs .apk.bin
+          # directly under the system loader, see merge step.
           for lib in $(ldd openwrt/staging_dir/host/bin/.apk.bin 2>/dev/null | awk '{print $3}' | grep '^/'); do
-            cp -L "$lib" host-tools/lib/ 2>/dev/null || true
+            case "$lib" in
+              */staging_dir/host/lib/*) cp -L "$lib" host-tools/lib/ ;;
+            esac
           done
           cp -L openwrt/staging_dir/host/lib/ld-linux-*.so.2 host-tools/lib/ 2>/dev/null || true
           echo "Bundled OpenWrt host apk + libs for publish mkndx"
@@ -912,7 +915,12 @@ jobs:
           mkdir -p /tmp/apk-mkndx-root
           (
             cd packages
-            ../host-tools/apk mkndx \
+            # Run .apk.bin directly under the system loader with
+            # bundled staging libs on LD_LIBRARY_PATH. The apk
+            # wrapper script execs the staging loader with a
+            # restricted library path, which cannot find system
+            # libs (libpthread) in the Publish runner.
+            LD_LIBRARY_PATH="$PWD/../lib:$PWD/../host-tools/lib" ../host-tools/.apk.bin mkndx \
               --root /tmp/apk-mkndx-root \
               --keys-dir /tmp/apk-mkndx-root \
               --allow-untrusted \
