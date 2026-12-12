@@ -637,7 +637,7 @@ jobs:
               gitdate="$(git -C feeds/jell log -1 --format=%ci -- "$ipk" 2>/dev/null)" || true
               if [[ "$gitdate" && "$gitdate" != null ]]; then
                 gitdate="$(date -d "$gitdate" +%s)"
-                now="$(date -d "$(date)" +%s)"
+                now="$(date +%s)"
                 [ "$during" ] || during="1.05"
                 durings=`echo "$during*60*60*24" | bc`
                 if [[ $(($gitdate + ${durings%.*})) -gt $now && $ipk != luci-base && $ipk != luci-mod-* ]]; then
