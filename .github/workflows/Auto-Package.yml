@@ -59,7 +59,84 @@ env:
   TZ: Asia/Shanghai
 
 jobs:
+  # Adaptive sharding: count this round's selected packages first
+  # (same selection logic as the Compile step), then size the shard
+  # matrix to the workload. A full jell sync selects ~866 packages
+  # and needs all 12 shards/SDK to stay under the 350-min cap; a
+  # quiet round selects a handful, and 24 jobs/target is pure queue
+  # and setup waste. Luci shards cap at 4 (~120 pkgs each), non-luci
+  # at 8 (~50 each) — the counts the 2026-12-11/12 full runs proved.
+  prepare:
+    if: github.event.repository.owner.id == github.event.sender.id || ! github.event.sender.id
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    outputs:
+      luci_shards: ${{ steps.count.outputs.luci_shards }}
+      nonluci_shards: ${{ steps.count.outputs.nonluci_shards }}
+      shards: ${{ steps.count.outputs.shards }}
+    steps:
+    - name: Count selected packages and size shards
+      id: count
+      env:
+        SEED_ONLY: ${{ inputs.seed_only }}
+      run: |
+        if [ "${SEED_ONLY}" = "true" ]; then
+          echo "seed mode: single shard per SDK"
+          echo "luci_shards=1" >> $GITHUB_OUTPUT
+          echo "nonluci_shards=0" >> $GITHUB_OUTPUT
+          echo "shards=[1]" >> $GITHUB_OUTPUT
+          exit 0
+        fi
+        git clone --quiet https://github.com/kenzok8/jell.git jell-feed
+        # Selection parsing mirrors the Compile step exactly.
+        fpkg="$(echo "${{github.event.action}}" | sed -e 's/\(aarch64_generic\|x86_64\|i386_pentium4\|arm_arm1176jzf-s_vfp\|aarch64_cortex-a72\|arm_cortex-a7\|arm_cortex-a7_neon-vfpv4\|arm_cortex-a9\|arm_cortex-a15_neon-vfpv4\|arm_cortex-a5_vfpv4\|mipsel_24kc\|mips_24kc\|aarch64_cortex-a53\|arm_xscale\|arm_cortex-a9_vfpv3-d16\| [0-9][0-9.]*\| ssh\| noser\| cw\)//g' | sed -e 's/ //g')"
+        during_raw="$(echo "${{github.event.action}}" | grep -o -E ' [0-9][0-9.]*' | sed -e 's/ //')"
+        during="$during_raw"
+        [ "$during" ] || during="1.05"
+        durings=$(echo "$during*60*60*24" | bc)
+        now="$(date +%s)"
+        luci_count=0
+        other_count=0
+        for ipk in $(cd jell-feed && ls -d */ 2>/dev/null | sed 's:/$::' | grep -E "$fpkg"); do
+          if [[ "$fpkg" && ! "$during_raw" ]]; then
+            selected=1
+          else
+            selected=0
+            gitdate="$(git -C jell-feed log -1 --format=%ci -- "$ipk" 2>/dev/null)" || true
+            if [[ "$gitdate" && "$gitdate" != null ]]; then
+              gitdate="$(date -d "$gitdate" +%s)"
+              if [[ $(($gitdate + ${durings%.*})) -gt $now && $ipk != luci-base && $ipk != luci-mod-* ]]; then
+                selected=1
+              fi
+            fi
+          fi
+          if [ "$selected" = 1 ]; then
+            if [[ $ipk == luci-* ]]; then
+              luci_count=$((luci_count+1))
+            else
+              other_count=$((other_count+1))
+            fi
+          fi
+        done
+        luci_shards=$(( (luci_count + 119) / 120 ))
+        [ "$luci_shards" -gt 4 ] && luci_shards=4
+        nonluci_shards=$(( (other_count + 49) / 50 ))
+        [ "$nonluci_shards" -gt 8 ] && nonluci_shards=8
+        total=$((luci_shards + nonluci_shards))
+        if [ "$total" -eq 0 ]; then
+          # Nothing selected: one empty shard per SDK keeps the run
+          # shape; Publish skips the upload on zero packages.
+          luci_shards=1
+          total=1
+        fi
+        shards=$(seq -s, 1 "$total")
+        echo "selected: luci=$luci_count other=$other_count -> luci_shards=$luci_shards nonluci_shards=$nonluci_shards shards=[$shards]"
+        echo "luci_shards=$luci_shards" >> $GITHUB_OUTPUT
+        echo "nonluci_shards=$nonluci_shards" >> $GITHUB_OUTPUT
+        echo "shards=[$shards]" >> $GITHUB_OUTPUT
+
   build:
+    needs: prepare
     if: github.event.repository.owner.id == github.event.sender.id || ! github.event.sender.id  
     runs-on: ubuntu-26.04
     
@@ -70,20 +147,22 @@ jobs:
       matrix:
         target: ["${{ github.event.client_payload.target || inputs.target }}"]
         sdk: ["24.10", "25.12"]
-        # 12 shards by package type: luci-* on shards 1-4 (hash%4),
-        # everything else on shards 5-12 (hash%8) — see
-        # in_this_shard() in the Compile step. One run carries all 12
-        # shards so Publish merges them into a single complete index;
-        # splitting across dispatches would let each publish overwrite
-        # the feed index with only its own packages.
+        # Adaptive shard count from the prepare job: luci-* on shards
+        # 1..luci_shards, everything else on the following
+        # nonluci_shards shards — see in_this_shard() in the Compile
+        # step. One run carries all shards so Publish merges them
+        # into a single complete index; splitting across dispatches
+        # would let each publish overwrite the feed index with only
+        # its own packages.
         # (2026-12-11: non-luci went 4 -> 8 shards; at 4 shards each
         # held ~96 packages and serial compile took 275-349 min,
         # against the 350-min job cap. ~49 packages/shard now.
         # 2026-12-12: luci went 2 -> 4 shards; 25.12 luci shards took
         # 323/348 min at 2 shards, against the same cap, while 24.10
-        # luci took 46/51 min. One target is now 24 jobs, over the
-        # 20-concurrency cap; excess jobs queue inside the run.)
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        # luci took 46/51 min. Fixed 12 shards/SDK made 24 jobs per
+        # target even on quiet rounds, so the count is now adaptive:
+        # full selection still gets 4+8, small rounds get 1+1.)
+        shard: ${{ fromJSON(needs.prepare.outputs.shards) }}
         
     steps:
     - name: Checkout
@@ -492,22 +571,23 @@ jobs:
           echo -e "$(($(nproc)+1)) thread compile"
           fpkg="$(echo "${{github.event.action}}" | sed -e 's/\(aarch64_generic\|x86_64\|i386_pentium4\|arm_arm1176jzf-s_vfp\|aarch64_cortex-a72\|arm_cortex-a7\|arm_cortex-a7_neon-vfpv4\|arm_cortex-a9\|arm_cortex-a15_neon-vfpv4\|arm_cortex-a5_vfpv4\|mipsel_24kc\|mips_24kc\|aarch64_cortex-a53\|arm_xscale\|arm_cortex-a9_vfpv3-d16\| [0-9][0-9.]*\| ssh\| noser\| cw\)//g' | sed -e 's/ //g')"
           during="$(echo "${{github.event.action}}" | grep -o -E ' [0-9][0-9.]*' | sed -e 's/ //')"
-          # Shard assignment: luci-* packages on shards 1-4 (hash%4),
-          # everything else on shards 5-12 (hash%8), so the same package
-          # always lands on the same shard across runs and each shard
-          # holds one package type. SHARD_COUNT must match the matrix
-          # shard list (it was hardcoded 1: a matrix-only change left
-          # shard 2+ empty).
+          # Shard assignment: luci-* packages on shards
+          # 1..LUCI_SHARDS, everything else on the following
+          # NONLUCI_SHARDS shards (counts from the prepare job,
+          # sized to this round's selected package count), so each
+          # shard holds one package type.
           SHARD="${{ matrix.shard }}"
-          SHARD_COUNT=12
+          LUCI_SHARDS="${{ needs.prepare.outputs.luci_shards }}"
+          NONLUCI_SHARDS="${{ needs.prepare.outputs.nonluci_shards }}"
+          SHARD_COUNT=$((LUCI_SHARDS + NONLUCI_SHARDS))
           function in_this_shard(){
             local pkg="$1"
             local h
             h=$(printf '%s' "$pkg" | cksum | awk '{print $1}')
             if [[ "$pkg" == luci-* ]]; then
-              [ $(( h % 4 + 1 )) -eq "$SHARD" ]
+              [ "$LUCI_SHARDS" -gt 0 ] && [ $(( h % LUCI_SHARDS + 1 )) -eq "$SHARD" ]
             else
-              [ $(( h % 8 + 5 )) -eq "$SHARD" ]
+              [ "$NONLUCI_SHARDS" -gt 0 ] && [ $(( h % NONLUCI_SHARDS + LUCI_SHARDS + 1 )) -eq "$SHARD" ]
             fi
           }
           function comp(){
