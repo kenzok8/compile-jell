@@ -7,7 +7,7 @@
 [6]: https://github.com/kenzok8/compile-jell/issues/new
 [7]: https://img.shields.io/github/v/release/hyird/Action-small-compile
 [8]: https://github.com/kenzok8/compile-jell/releases
-[10]: https://img.shields.io/badge/Contact-telegram-red
+[10]: https://img.shields.io/badge/Contact-telegram-blue
 [11]: https://t.me/joinchat/JjxmyRZZXJWb74I-sCrryA
 [12]: https://github.com/kenzok8/compile-jell/actions/workflows/Auto-Package.yml/badge.svg
 [13]: https://github.com/kenzok8/compile-jell/actions
@@ -19,7 +19,7 @@
 [![Issue Welcome][5]][6]
 [![AutoBuild][12]][13]
 
-<a href="https://t.me/joinchat/JjxmyRZZXJWb74I-sCrryA" target="_blank">Telegram</a>
+<a href="https://t.me/joinchat/JjxmyRZZXJWb74I-sCrryA" target="_blank">telegram</a>
 
 ##### 源码来源：
 [![kiddin9](https://img.shields.io/badge/compile-kiddin9-red.svg?style=flat&logo=appveyor)](https://github.com/kiddin9/packages-compile)
