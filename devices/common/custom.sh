@@ -46,6 +46,10 @@ for dump in logs/feeds/jell/*/dump.txt; do
   cat "$dump" || true
   echo "::endgroup::"
 done
+# official luci feed (25.12+) ships a same-name luci-app-adguardhome (version 16);
+# force the jell one (kenzok78/luci-app-adguardhome, 1.0-r9). Must run after
+# feeds update (which would restore it) and before feeds install.
+rm -rf feeds/luci/applications/luci-app-adguardhome
 ./scripts/feeds install -a -p jell -f
 ./scripts/feeds install -a
 
