@@ -62,12 +62,10 @@ jobs:
   # Adaptive sharding: count this round's selected packages first
   # (same selection logic as the Compile step), then size the shard
   # matrix to the workload. A full jell sync selects ~866 packages
-  # and needs all 16 shards/SDK to stay under the 350-min cap; a
-  # quiet round selects a handful, and 32 jobs/target is pure queue
+  # and needs all 12 shards/SDK to stay under the 350-min cap; a
+  # quiet round selects a handful, and 24 jobs/target is pure queue
   # and setup waste. Luci shards cap at 4 (~120 pkgs each), non-luci
-  # at 12 (~34 each): at 8 the heaviest hash bucket held 59 packages
-  # incl. many heavy ones and timed out at 350 min on three targets
-  # (25.12 #10, 2026-12-14/15); 12 caps the heaviest bucket at ~42.
+  # at 8 (~50 each) — the counts the 2026-12-11/12 full runs proved.
   prepare:
     if: github.event.repository.owner.id == github.event.sender.id || ! github.event.sender.id
     runs-on: ubuntu-26.04
@@ -122,8 +120,8 @@ jobs:
         done
         luci_shards=$(( (luci_count + 119) / 120 ))
         [ "$luci_shards" -gt 4 ] && luci_shards=4
-        nonluci_shards=$(( (other_count + 33) / 34 ))
-        [ "$nonluci_shards" -gt 12 ] && nonluci_shards=12
+        nonluci_shards=$(( (other_count + 49) / 50 ))
+        [ "$nonluci_shards" -gt 8 ] && nonluci_shards=8
         total=$((luci_shards + nonluci_shards))
         if [ "$total" -eq 0 ]; then
           # Nothing selected: one empty shard per SDK keeps the run
