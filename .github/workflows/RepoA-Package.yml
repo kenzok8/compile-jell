@@ -100,8 +100,20 @@ jobs:
       run: |
         set -euo pipefail
         # Dry run only: do not delete releases or tags.
-        gh api --paginate --slurp "repos/${GH_REPO}/releases?per_page=100" \
-          | jq -r '[.[][]] | sort_by(.created_at) | reverse | .[30:][]? | [.id, .tag_name] | @tsv' \
+        # Use GraphQL without assets to avoid REST /releases?per_page=100 HTTP 504 timeouts.
+        owner="${GH_REPO%%/*}"
+        name="${GH_REPO#*/}"
+        gh api graphql --paginate --slurp \
+          -f owner="$owner" -f name="$name" \
+          -f query='query($owner: String!, $name: String!, $endCursor: String) {
+            repository(owner: $owner, name: $name) {
+              releases(first: 100, after: $endCursor, orderBy: {field: CREATED_AT, direction: DESC}) {
+                nodes { databaseId tagName createdAt }
+                pageInfo { hasNextPage endCursor }
+              }
+            }
+          }' \
+          | jq -r '[.[].data.repository.releases.nodes[]] | sort_by(.createdAt) | reverse | .[30:][]? | [.databaseId, .tagName] | @tsv' \
           | while IFS=$'\t' read -r release_id tag; do
               echo "Would delete release ID ${release_id} (tag: ${tag})"
             done
