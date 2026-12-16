@@ -1115,6 +1115,13 @@ jobs:
         tag_name: ${{ env.date }}_${{ env.SDK_VER }}_${{matrix.target}}
         body_path: release.txt
 
+    - name: Merge R2 existing feed into index
+      if: ${{ ! contains(github.event.action, 'noser') && env.SKIP_R2_UPLOAD != 'true' }}
+      env:
+        SDK_VER: ${{ env.SDK_VER }}
+        TARGET: ${{ matrix.target }}
+      run: bash scripts/merge-r2-feed.sh
+
     - name: Upload packages to Cloudflare R2
       if: ${{ ! contains(github.event.action, 'noser') && env.SKIP_R2_UPLOAD != 'true' }}
       run: |
@@ -1123,7 +1130,9 @@ jobs:
         [ -n "${{ env.R2_SECRET_ACCESS_KEY }}" ] || { echo "Missing R2_SECRET_ACCESS_KEY"; exit 1; }
         [ -n "${{ env.R2_BUCKET }}" ] || { echo "Missing R2_BUCKET"; exit 1; }
 
-        curl -fsSL https://rclone.org/install.sh | sudo bash
+        if ! command -v rclone >/dev/null 2>&1; then
+          curl -fsSL https://rclone.org/install.sh | sudo bash
+        fi
         mkdir -p ~/.config/rclone
         cat > ~/.config/rclone/rclone.conf <<EOF
         [r2]
@@ -1137,12 +1146,18 @@ jobs:
         EOF
 
         pkg_count=$(find packages -maxdepth 1 -type f \( -name '*.ipk' -o -name '*.apk' \) | wc -l)
-        echo "Uploading ${pkg_count} packages to openwrt-feed/jell/${{ env.SDK_VER }}/${{matrix.target}}/ ..."
-        rclone copy packages/ "r2:${{ env.R2_BUCKET }}/openwrt-feed/jell/${{ env.SDK_VER }}/${{matrix.target}}/" \
+        REMOTE="r2:${{ env.R2_BUCKET }}/openwrt-feed/jell/${{ env.SDK_VER }}/${{matrix.target}}"
+        echo "Uploading ${pkg_count} packages + complete merged index to openwrt-feed/jell/${{ env.SDK_VER }}/${{matrix.target}}/ ..."
+        rclone copy packages/ "${REMOTE}/" \
           --checksum --fast-list --transfers 8 --checkers 16
 
+        if [ -s _superseded.txt ]; then
+          sup_count=$(wc -l < _superseded.txt)
+          echo "Removing ${sup_count} superseded old package version(s) from R2..."
+          rclone delete "${REMOTE}/" --files-from _superseded.txt --fast-list --checkers 16
+        fi
+
         echo "Verifying upload ..."
-        REMOTE="r2:${{ env.R2_BUCKET }}/openwrt-feed/jell/${{ env.SDK_VER }}/${{matrix.target}}"
         remote_files=$(rclone lsf "$REMOTE" --files-only --fast-list)
         remote_count=$(echo "$remote_files" | grep -c . || true)
         echo "Remote has ${remote_count} files"

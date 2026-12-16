@@ -900,6 +900,13 @@ jobs:
         fi
 
 
+    - name: Merge R2 existing feed into index (dry-run, read-only)
+      if: always()
+      env:
+        SDK_VER: ${{ matrix.sdk }}
+        TARGET: ${{ matrix.target }}
+      run: bash scripts/merge-r2-feed.sh
+
     - name: Verify summary (dry-run, nothing uploaded)
       if: always()
       run: |
