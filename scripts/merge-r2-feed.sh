@@ -186,7 +186,7 @@ def parse_adbdump(path):
     with open(path) as f:
         for raw in f:
             line = raw.rstrip("\n")
-            if line == "packages:":
+            if line.startswith("packages:"):
                 in_pkgs = True
                 continue
             if not in_pkgs:
