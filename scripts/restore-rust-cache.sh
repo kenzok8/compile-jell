@@ -23,10 +23,14 @@ if [ "${R2_CACHE_ENABLED:-}" = "true" ]; then
   r2_dir="r2:${R2_BUCKET}/toolchain-cache/${key}"
 
   # Ask OpenWrt's own Makefile for the exact STAGING_DIR and stamp paths on this runner.
+  # Match top-level Makefile exports (LC_ALL=C LANG=C TZ=UTC) and pass BUILD_SUBDIR=package/...
+  # on the make command line so rules.mk sets IS_PACKAGE_BUILD=1 (staging_dir/hostpkg/stamp)
+  # and find_md5 sort order matches real package builds identically.
   mapfile -t rust_vals < <(
     cd openwrt && \
-    TOPDIR="$PWD" IS_PACKAGE_BUILD=1 SDK=1 PATH="$PWD/staging_dir/host/bin:$PATH" \
+    LC_ALL=C LANG=C TZ=UTC TOPDIR="$PWD" SDK=1 PATH="$PWD/staging_dir/host/bin:$PATH" \
       make -s -r -C feeds/packages/lang/rust \
+        BUILD_SUBDIR=package/feeds/packages/rust \
         val.STAGING_DIR \
         val.HOST_STAMP_PREPARED \
         val.HOST_STAMP_CONFIGURED \
@@ -63,15 +67,14 @@ if [ "${R2_CACHE_ENABLED:-}" = "true" ]; then
       touch "$stamp_configured"
       touch "$stamp_built"
       touch "$stamp_installed"
-      if perl openwrt/scripts/timestamp.pl \
-           -x "*/.svn*" -x ".*" -x "*:*" -x "*!*" -x "* *" -x "*#*" -x "*/.*_check" -x "*/.*.swp" -x "*/.pkgdir*" \
-           -n "$stamp_prepared" openwrt/feeds/packages/lang/rust; then
+      # Self-verify against OpenWrt's top-level make: must no-op cleanly within 30s.
+      if (cd openwrt && timeout 30 make package/feeds/packages/rust/host/compile V=s); then
         hit="true"
-        echo "Restored rust/host from R2 cache (${key}) with fresh runner stamps:"
+        echo "Restored rust/host from R2 cache (${key}) and verified no-op host-compile:"
         echo "  prepared:  ${stamp_prepared}"
         echo "  installed: ${stamp_installed}"
       else
-        echo "WARNING: rdep timestamp check failed for ${stamp_prepared}, falling back to full build"
+        echo "WARNING: rust/host no-op verification failed, falling back to full build"
         rm -rf "$host_build_dir" "$stamp_installed"
       fi
     else
