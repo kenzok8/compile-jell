@@ -61,7 +61,12 @@ if [ "${R2_CACHE_ENABLED:-}" = "true" ]; then
       host_build_dir="$(dirname "$stamp_prepared")"
       rm -rf "$host_build_dir"
       mkdir -p "$host_build_dir" "$(dirname "$stamp_installed")"
-      # Wait 1s so stamps are strictly newer than feeds/packages/lang/rust (rdep timestamp.pl check).
+      # Ensure dl/rustc-*-src.tar.xz exists BEFORE touching HOST_STAMP_PREPARED:
+      # include/download.mk makes HOST_STAMP_PREPARED depend on $(DL_DIR)/$(PKG_SOURCE)
+      # and checks its sha256, so a missing tarball triggers a re-download whose newer
+      # mtime invalidates HOST_STAMP_PREPARED and forces a full 2h rustc rebuild.
+      (cd openwrt && make package/feeds/packages/rust/download)
+      # Wait 1s so stamps are strictly newer than feeds/packages/lang/rust and dl/*.tar.xz.
       sleep 1
       touch "$stamp_prepared"
       touch "$stamp_configured"
