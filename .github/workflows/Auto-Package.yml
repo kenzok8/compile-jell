@@ -74,17 +74,43 @@ jobs:
       luci_shards: ${{ steps.count.outputs.luci_shards }}
       nonluci_shards: ${{ steps.count.outputs.nonluci_shards }}
       shards: ${{ steps.count.outputs.shards }}
+      sdks: ${{ steps.count.outputs.sdks }}
     steps:
     - name: Count selected packages and size shards
       id: count
       env:
         SEED_ONLY: ${{ inputs.seed_only }}
+        BACKFILL: ${{ contains(github.event.action, 'backfill') }}
       run: |
+        if [ "${BACKFILL}" = "true" ]; then
+          # Backfill: compile only the missing non-luci hash bucket
+          # (cksum % 8 == 5, shard #10 of the full run) split over
+          # 2 shards, 25.12 only; Publish merges the original run's
+          # shard artifacts so the sub-feed index does not shrink.
+          git clone --quiet https://github.com/kenzok8/jell.git jell-feed
+          n=0; n1=0; n2=0
+          for ipk in $(cd jell-feed && ls -d */ | sed 's:/$::'); do
+            case "$ipk" in luci-*) continue;; esac
+            h=$(printf '%s' "$ipk" | cksum | awk '{print $1}')
+            if [ $((h % 8)) -eq 5 ]; then
+              n=$((n+1))
+              if [ $(((h / 8) % 2)) -eq 0 ]; then n1=$((n1+1)); else n2=$((n2+1)); fi
+              echo "backfill pkg: $ipk"
+            fi
+          done
+          echo "backfill selected: $n (shard1=$n1 shard2=$n2)"
+          echo "luci_shards=0" >> $GITHUB_OUTPUT
+          echo "nonluci_shards=2" >> $GITHUB_OUTPUT
+          echo "shards=[1,2]" >> $GITHUB_OUTPUT
+          echo 'sdks=["25.12"]' >> $GITHUB_OUTPUT
+          exit 0
+        fi
         if [ "${SEED_ONLY}" = "true" ]; then
           echo "seed mode: single shard per SDK"
           echo "luci_shards=1" >> $GITHUB_OUTPUT
           echo "nonluci_shards=0" >> $GITHUB_OUTPUT
           echo "shards=[1]" >> $GITHUB_OUTPUT
+          echo 'sdks=["24.10","25.12"]' >> $GITHUB_OUTPUT
           exit 0
         fi
         git clone --quiet https://github.com/kenzok8/jell.git jell-feed
@@ -134,6 +160,7 @@ jobs:
         echo "luci_shards=$luci_shards" >> $GITHUB_OUTPUT
         echo "nonluci_shards=$nonluci_shards" >> $GITHUB_OUTPUT
         echo "shards=[$shards]" >> $GITHUB_OUTPUT
+        echo 'sdks=["24.10","25.12"]' >> $GITHUB_OUTPUT
 
   build:
     needs: prepare
@@ -146,7 +173,7 @@ jobs:
       fail-fast: false
       matrix:
         target: ["${{ github.event.client_payload.target || inputs.target }}"]
-        sdk: ["24.10", "25.12"]
+        sdk: ${{ fromJSON(needs.prepare.outputs.sdks) }}
         # Adaptive shard count from the prepare job: luci-* on shards
         # 1..luci_shards, everything else on the following
         # nonluci_shards shards — see in_this_shard() in the Compile
@@ -634,6 +661,20 @@ jobs:
             git -C feeds/jell fetch --unshallow --quiet || echo "WARNING: feeds/jell unshallow failed, selection dates unreliable"
           fi
           selected_pkgs=()
+          if [[ "${{github.event.action}}" == *backfill* ]]; then
+            # Backfill: only the missing bucket (cksum % 8 == 5),
+            # split by (h/8)%2 across shards 1/2. All jell.b dirs,
+            # no date/fpkg selection.
+            for ipk in $(ls jell.b); do
+              case "$ipk" in luci-*) continue;; esac
+              h=$(printf '%s' "$ipk" | cksum | awk '{print $1}')
+              if [ $((h % 8)) -eq 5 ] && [ $(((h / 8) % 2 + 1)) -eq "$SHARD" ]; then
+                selected_pkgs+=( "$ipk" )
+                echo "backfill select $ipk (shard ${SHARD})"
+              fi
+            done
+            echo "backfill shard ${SHARD} selected ${#selected_pkgs[@]} packages"
+          else
           for ipk in $(ls jell.b | grep -E "$fpkg"); do
             echo $ipk
             if [[ "$fpkg" && ! "$during" ]]; then
@@ -665,6 +706,7 @@ jobs:
               fi
             fi
           done
+          fi
 
           luci_pkgs=()
           other_pkgs=()
@@ -837,7 +879,7 @@ jobs:
     # from the build job is repeated here so a skipped build cannot
     # trigger a publish.
     if: always() && !inputs.seed_only && (github.event.repository.owner.id == github.event.sender.id || ! github.event.sender.id)
-    needs: build
+    needs: [prepare, build]
     runs-on: ubuntu-26.04
     timeout-minutes: 60
 
@@ -846,7 +888,7 @@ jobs:
       fail-fast: false
       matrix:
         target: ["${{ github.event.client_payload.target || inputs.target }}"]
-        sdk: ["24.10", "25.12"]
+        sdk: ${{ fromJSON(needs.prepare.outputs.sdks) }}
 
     steps:
     - name: Checkout
@@ -897,6 +939,19 @@ jobs:
         path: _shards
         merge-multiple: false
 
+    - name: Download original run artifacts (backfill)
+      # Cross-run download: the original full run's shard artifacts,
+      # merged under this run's backfill packages (new wins on
+      # same-name) so Publish rebuilds the COMPLETE index.
+      uses: actions/download-artifact@main
+      if: ${{ contains(github.event.action, 'backfill') }}
+      with:
+        pattern: packages-${{ matrix.target }}-${{ matrix.sdk }}-*
+        path: _orig
+        merge-multiple: false
+        run-id: ${{ github.event.client_payload.backfill_run_id }}
+        github-token: ${{ secrets.GITHUB_TOKEN }}
+
     - name: Merge shard packages and official indexes
       # Shards partition packages by cksum%2 (no overlap). Reuse each
       # shard's `make package/index` output instead of a home-grown
@@ -918,6 +973,17 @@ jobs:
           shard_dirs=( _shards/ )
         else
           shard_dirs=( _shards/*/ )
+        fi
+        # Backfill: original run's shards merge FIRST, this run's
+        # backfill packages overwrite same-name files after.
+        if [ -d _orig ]; then
+          orig_dirs=( _orig/*/ )
+          echo "backfill: ${#orig_dirs[@]} original shard artifacts"
+          if [ ${#orig_dirs[@]} -lt 10 ]; then
+            echo "ERROR: original run artifacts incomplete (${#orig_dirs[@]}), refusing to publish a shrunken index" >&2
+            exit 1
+          fi
+          shard_dirs=( "${orig_dirs[@]}" "${shard_dirs[@]}" )
         fi
         if [ ${#shard_dirs[@]} -eq 0 ]; then
           echo "WARNING: no shard artifacts under _shards/"
@@ -957,6 +1023,10 @@ jobs:
         ipk_count=$(find packages -maxdepth 1 -type f -name '*.ipk' 2>/dev/null | wc -l)
         apk_count=$(find packages -maxdepth 1 -type f -name '*.apk' 2>/dev/null | wc -l)
         echo "Merged packages: ${ipk_count} ipk, ${apk_count} apk"
+        if [ -d _orig ] && [ "$apk_count" -lt 400 ]; then
+          echo "ERROR: backfill merge only ${apk_count} apk (<400), index would shrink; refusing" >&2
+          exit 1
+        fi
 
         # --- opkg index: concatenate official per-shard Packages ---
         rm -f packages/Packages packages/Packages.gz packages/Packages.sig

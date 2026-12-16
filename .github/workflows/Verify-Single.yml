@@ -23,6 +23,10 @@ on:
         description: 'Single jell package to compile'
         required: false
         default: 'tcping'
+      backfill_run_id:
+        description: 'Dry-run backfill merge: original run id whose shard artifacts Publish merges (empty = normal verify)'
+        required: false
+        default: ''
       seed_only:
         description: 'unused, kept for shared-step compatibility'
         type: boolean
@@ -809,6 +813,16 @@ jobs:
         path: _shards
         merge-multiple: false
 
+    - name: Download original run artifacts (backfill dry-run)
+      uses: actions/download-artifact@main
+      if: ${{ inputs.backfill_run_id != '' }}
+      with:
+        pattern: packages-${{ matrix.target }}-${{ matrix.sdk }}-*
+        path: _orig
+        merge-multiple: false
+        run-id: ${{ inputs.backfill_run_id }}
+        github-token: ${{ secrets.GITHUB_TOKEN }}
+
     - name: Merge shard packages and official indexes
       # Shards partition packages by cksum%2 (no overlap). Reuse each
       # shard's `make package/index` output instead of a home-grown
@@ -830,6 +844,11 @@ jobs:
           shard_dirs=( _shards/ )
         else
           shard_dirs=( _shards/*/ )
+        fi
+        if [ -d _orig ]; then
+          orig_dirs=( _orig/*/ )
+          echo "backfill dry-run: ${#orig_dirs[@]} original shard artifacts"
+          shard_dirs=( "${orig_dirs[@]}" "${shard_dirs[@]}" )
         fi
         if [ ${#shard_dirs[@]} -eq 0 ]; then
           echo "WARNING: no shard artifacts under _shards/"
