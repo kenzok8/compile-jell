@@ -13,7 +13,7 @@ on:
   #   branches:
   #     - master
   schedule:
-    - cron: 30 20 * * *
+    - cron: 30 22 * * *
   watch:
     types: started
   workflow_dispatch:
